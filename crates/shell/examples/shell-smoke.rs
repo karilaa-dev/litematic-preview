@@ -56,7 +56,19 @@ mod smoke {
         let path = std::fs::canonicalize(&args[0]).unwrap();
         let data = std::fs::read(&args[1]).unwrap();
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let module = LoadLibraryW(&HSTRING::from(path.as_os_str()))?;
+        let path = HSTRING::from(path.as_os_str());
+        for pass in 0..3 {
+            exercise(&path, &data, pass)?;
+            println!(
+                "Completed DLL load/activate/render/unload cycle {}",
+                pass + 1
+            );
+        }
+        CoUninitialize();
+        Ok(())
+    }
+    unsafe fn exercise(path: &HSTRING, data: &[u8], pass: i32) -> Result<()> {
+        let module = LoadLibraryW(path)?;
         let factory: FactoryFn =
             std::mem::transmute(GetProcAddress(module, s!("DllGetClassObject")).unwrap());
         let unload: UnloadFn =
@@ -86,7 +98,7 @@ mod smoke {
         let weak_source = GUID::from_u128(0x00000038_0000_0000_c000_000000000046);
         assert_eq!(source.query(&weak_source, &mut raw), E_NOINTERFACE);
         assert!(raw.is_null());
-        let stream = SHCreateMemStream(Some(&data)).unwrap();
+        let stream = SHCreateMemStream(Some(data)).unwrap();
         source.Initialize(&stream, 0)?;
         assert_eq!(
             source.Initialize(&stream, 0).unwrap_err().code(),
@@ -98,7 +110,8 @@ mod smoke {
         drop(source);
         let mut bitmap = HBITMAP::default();
         let mut alpha = WTSAT_UNKNOWN;
-        thumb.GetThumbnail(127, &mut bitmap, &mut alpha)?;
+        let side = 127 + pass;
+        thumb.GetThumbnail(side as u32, &mut bitmap, &mut alpha)?;
         assert_eq!(alpha, WTSAT_ARGB);
         let mut section = DIBSECTION::default();
         let len = size_of::<DIBSECTION>() as i32;
@@ -112,8 +125,8 @@ mod smoke {
         );
         let bits = section.dsBm;
         assert_eq!(bits.bmBitsPixel, 32);
-        assert!((1..=127).contains(&bits.bmWidth) && (1..=127).contains(&bits.bmHeight));
-        assert_eq!(bits.bmWidth.max(bits.bmHeight), 127);
+        assert!((1..=side).contains(&bits.bmWidth) && (1..=side).contains(&bits.bmHeight));
+        assert_eq!(bits.bmWidth.max(bits.bmHeight), side);
         assert!(!bits.bmBits.is_null());
         let rgba = std::slice::from_raw_parts(
             bits.bmBits as *const u8,
@@ -172,12 +185,12 @@ mod smoke {
         let mut rect = RECT {
             left: 8,
             top: 14,
-            right: 424,
+            right: 424 + pass,
             bottom: 430,
         };
         preview.SetWindow(host, &rect)?;
         for _ in 0..4 {
-            init(&source, &data)?;
+            init(&source, data)?;
             preview.DoPreview()?;
             let child = ole.GetWindow()?;
             preview.Unload()?;
@@ -200,7 +213,7 @@ mod smoke {
             std::thread::sleep(Duration::from_millis(2));
         }
         preview.Unload()?;
-        init(&source, &data)?;
+        init(&source, data)?;
         preview.DoPreview()?;
         rect.right -= 28;
         preview.SetRect(&rect)?;
@@ -242,10 +255,17 @@ mod smoke {
             std::thread::sleep(Duration::from_millis(10));
         }
         FreeLibrary(module)?;
+        let unloaded_by = Instant::now() + Duration::from_secs(2);
+        while GetModuleHandleW(path).is_ok() {
+            assert!(
+                Instant::now() < unloaded_by,
+                "DLL remained mapped after last loader reference"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         // Give asynchronous backend teardown a chance to fault while this
         // surrogate-like host is still alive and the DLL has been unloaded.
         std::thread::sleep(Duration::from_millis(200));
-        CoUninitialize();
         println!("Quick and detailed paints, resize, rapid unload, host destruction and DLL unload passed");
         Ok(())
     }
