@@ -15,7 +15,18 @@ try {
     @'
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
-Write-Output ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+Write-Output $identity.Name
+# Start-Process loads HKCU with the supplied credential but can inherit the
+# runner's environment. Expand HKCU's known folders against this user's profile.
+$profileKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $identity.User.Value
+$env:USERPROFILE = (Get-ItemProperty -LiteralPath $profileKey -Name ProfileImagePath).ProfileImagePath
+$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
+$env:APPDATA = [Environment]::GetFolderPath('ApplicationData', 'Create')
+if (-not $env:LOCALAPPDATA) { throw "LocalAppData could not be initialized for $($identity.Name) in $env:USERPROFILE" }
+$env:TEMP = $env:TMP = Join-Path $env:LOCALAPPDATA 'Temp'
+[void][IO.Directory]::CreateDirectory($env:TEMP)
+Write-Output "Test profile: $env:USERPROFILE, local app data: $env:LOCALAPPDATA"
 whoami.exe /groups | Select-String 'S-1-16-'
 if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Shell test requires an ordinary user token'

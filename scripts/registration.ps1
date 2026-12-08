@@ -6,7 +6,9 @@ if (-not [Environment]::Is64BitProcess) { throw 'Run 64-bit PowerShell.' }
 $thumb = '{42F71B69-0D5E-48DE-95A4-35EAF6068401}'
 $preview = '{42F71B69-0D5E-48DE-95A4-35EAF6068402}'
 $classes = 'Software\Classes'
-$stateDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'LitematicPreview'
+$localData = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
+if (-not $localData) { throw 'Windows could not initialize LocalAppData for the current user profile.' }
+$stateDir = Join-Path $localData 'LitematicPreview'
 $journal = Join-Path $stateDir 'registration-v1.json'
 $hive = [Microsoft.Win32.Registry]::CurrentUser
 
