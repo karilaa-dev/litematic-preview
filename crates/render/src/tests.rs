@@ -268,3 +268,39 @@ fn rotated_locked_top_face_uses_world_uvs_and_state_tints_are_specific() {
         [255; 4]
     );
 }
+
+#[test]
+fn native_offscreen_readback_agrees_with_reference_rasterizer_when_available() {
+    let assets = Assets::fallback();
+    let Ok(gpu) = pollster::block_on(crate::gpu::Gpu::new(&assets)) else {
+        eprintln!("No offscreen graphics adapter; CPU path covered separately");
+        return;
+    };
+    // Non-square triangles and odd row pitch catch a vertical flip or incorrect
+    // 256-byte copy alignment. Blue and glass distinguish channel/alpha errors.
+    let mut scene = line(&[
+        "minecraft:glass",
+        "minecraft:blue_wool",
+        "minecraft:oak_stairs",
+    ]);
+    scene.palette[3]
+        .properties
+        .insert("facing".into(), "east".into());
+    let cancel = AtomicBool::new(false);
+    let mesh = mesh::build(&scene, &assets, Quality::Fast, &cancel).unwrap();
+    let actual = gpu.draw(&mesh, 89).unwrap();
+    let expected = raster::draw(&mesh, &assets, 89, &cancel).unwrap();
+    let mismatches = actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0)
+        .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 3))
+        .count();
+    assert!(
+        mismatches < 89 * 89 / 100,
+        "{} pixels differ on {}",
+        mismatches,
+        gpu.name
+    );
+}
