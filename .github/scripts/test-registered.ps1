@@ -1,7 +1,9 @@
 # Runs only on the disposable Windows CI VM. Elevated COM clients can ignore
 # per-user COM registrations. Use an ordinary local user for Shell activation.
 [CmdletBinding()]
-param()
+param(
+    [string]$SmokeExe = 'target/debug/examples/registered-smoke.exe'
+)
 $ErrorActionPreference = 'Stop'
 $stage = Join-Path $env:PUBLIC ('litematic-test-' + [guid]::NewGuid().ToString('N'))
 $name = 'LpSmoke' + [guid]::NewGuid().ToString('N').Substring(0,8)
@@ -10,7 +12,7 @@ $user = $null
 try {
     [void](New-Item -ItemType Directory $stage)
     Copy-Item dist -Destination $stage -Recurse
-    Copy-Item target/release/examples/registered-smoke.exe,fixtures/small.litematic,fixtures/castle-sponge.schem -Destination $stage
+    Copy-Item $SmokeExe,fixtures/small.litematic,fixtures/castle-sponge.schem -Destination $stage
     $script = Join-Path $stage 'exercise.ps1'
     @'
 $ErrorActionPreference = 'Stop'

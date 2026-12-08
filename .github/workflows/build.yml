@@ -17,6 +17,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   identify:
@@ -54,7 +55,8 @@ jobs:
             echo "date=${utc%T*}" >> "$GITHUB_OUTPUT"
           fi
 
-  portable:
+  check-linux:
+    name: Check Linux workspace
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -68,6 +70,7 @@ jobs:
       - run: bash -n installer/build-msi.sh installer/publish-release.sh
 
   windows-x64:
+    name: Build and test Windows x64
     needs: identify
     runs-on: windows-2025
     env:
@@ -86,19 +89,29 @@ jobs:
         run: |
           python -c "import os, tomllib; v = tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version']; assert os.environ['GITHUB_REF_NAME'] == 'v' + v, f'Tag {os.environ[\"GITHUB_REF_NAME\"]} must match Cargo.toml version v{v}'"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Cache prepared Minecraft 26.3 asset pack
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/minecraft-assets
+          key: minecraft-26.3-pack-v1-${{ hashFiles('crates/render/src/assets.rs', 'crates/render/src/model.rs', 'crates/cli/src/main.rs', 'Cargo.lock') }}
       - name: Prepare vanilla block assets for the Windows package
         shell: pwsh
         run: |
-          $jar = Join-Path $env:RUNNER_TEMP 'minecraft-26.3.jar'
-          $pack = Join-Path $env:RUNNER_TEMP 'minecraft-26.3.pack'
-          Invoke-WebRequest 'https://piston-data.mojang.com/v1/objects/e877b6a07acd633fb3bb475002175cec036e7b87/client.jar' -OutFile $jar
-          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d') { throw 'Unexpected Minecraft 26.3 client digest' }
-          cargo run --locked --release -p litematic-preview -- prepare-assets $jar --output $pack
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $assetDir = Join-Path $env:RUNNER_TEMP 'minecraft-assets'
+          New-Item -ItemType Directory -Path $assetDir -Force | Out-Null
+          $pack = Join-Path $assetDir 'minecraft-26.3.pack'
+          if (-not (Test-Path -LiteralPath $pack)) {
+            $jar = Join-Path $env:RUNNER_TEMP 'minecraft-26.3.jar'
+            Invoke-WebRequest 'https://piston-data.mojang.com/v1/objects/e877b6a07acd633fb3bb475002175cec036e7b87/client.jar' -OutFile $jar
+            if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d') { throw 'Unexpected Minecraft 26.3 client digest' }
+            cargo run --locked -p litematic-preview -- prepare-assets $jar --output $pack
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Remove-Item -LiteralPath $jar -Force
+          }
           "LITEMATIC_ASSET_PACK=$pack" >> $env:GITHUB_ENV
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --release --locked --workspace
-      - run: cargo build --release --locked --workspace
+      - run: cargo test --locked --workspace
+      - run: cargo build --release --locked -p litematic-shell -p litematic-preview
       - name: Check AMD64 DLL exports and native shell behavior
         shell: pwsh
         run: |
@@ -110,11 +123,12 @@ jobs:
           foreach ($pattern in 'machine \(x64\)', '\bDllGetClassObject\b', '\bDllCanUnloadNow\b') {
             if ($pe -notmatch $pattern) { throw "Missing PE property $pattern" }
           }
-          cargo run --release --locked -p litematic-core --example fixtures -- fixtures
+          cargo run --locked -p litematic-core --example fixtures -- fixtures
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
+          cargo run --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/castle-sponge.schem
+          cargo run --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/castle-sponge.schem
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Validate registration and stage package
         shell: pwsh
         run: |
@@ -149,6 +163,13 @@ jobs:
           ./dist/scripts/uninstall.ps1
           if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$previewKey",'','') -ne 'PriorPreview') { throw 'Lost existing preview registration' }
           if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$thumbKey",'','') -ne 'LaterThumbnail') { throw 'Overwrote newer thumbnail registration' }
+      - name: Exercise registered handlers as a standard user
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          cargo build --locked -p litematic-shell --example registered-smoke
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./.github/scripts/test-registered.ps1 -SmokeExe target/debug/examples/registered-smoke.exe
       - name: Package unsigned Windows ZIP (non-signed builds)
         if: needs.identify.outputs.sign != 'true'
         shell: pwsh
@@ -169,13 +190,6 @@ jobs:
           path: release/${{ env.ZIP_ASSET }}
           archive: false
           if-no-files-found: error
-      - name: Exercise registered handlers as a standard user
-        timeout-minutes: 6
-        shell: pwsh
-        run: |
-          cargo build --release --locked -p litematic-shell --example registered-smoke
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./.github/scripts/test-registered.ps1
 
   sign-windows-binaries:
     name: Sign Windows binaries and scripts
@@ -376,12 +390,12 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [identify, portable, windows-x64, sign-windows-binaries, msi-install]
+    needs: [identify, check-linux, windows-x64, sign-windows-binaries, msi-install]
     if: >-
       always() &&
       github.event_name != 'pull_request' &&
       (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) &&
-      needs.portable.result == 'success' &&
+      needs.check-linux.result == 'success' &&
       needs.windows-x64.result == 'success' &&
       needs.msi-install.result == 'success' &&
       (needs.sign-windows-binaries.result == 'success' || needs.sign-windows-binaries.result == 'skipped')
