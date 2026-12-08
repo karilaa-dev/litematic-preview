@@ -21,11 +21,14 @@ Write-Output $identity.Name
 # runner's environment. Expand HKCU's known folders against this user's profile.
 $profileKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $identity.User.Value
 $env:USERPROFILE = (Get-ItemProperty -LiteralPath $profileKey -Name ProfileImagePath).ProfileImagePath
-$env:LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
-$env:APPDATA = [Environment]::GetFolderPath('ApplicationData', 'Create')
-if (-not $env:LOCALAPPDATA) { throw "LocalAppData could not be initialized for $($identity.Name) in $env:USERPROFILE" }
+# This secondary logon has no Explorer first-run setup. Provision its own
+# profile directories before invoking the packaged installer and the Shell.
+$env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData\Local'
+$env:APPDATA = Join-Path $env:USERPROFILE 'AppData\Roaming'
 $env:TEMP = $env:TMP = Join-Path $env:LOCALAPPDATA 'Temp'
-[void][IO.Directory]::CreateDirectory($env:TEMP)
+foreach ($dir in @($env:TEMP,$env:APPDATA,(Join-Path $env:USERPROFILE 'AppData\LocalLow'))) {
+    [void][IO.Directory]::CreateDirectory($dir)
+}
 Write-Output "Test profile: $env:USERPROFILE, local app data: $env:LOCALAPPDATA"
 whoami.exe /groups | Select-String 'S-1-16-'
 if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {

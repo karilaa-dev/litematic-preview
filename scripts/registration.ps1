@@ -7,7 +7,10 @@ $thumb = '{42F71B69-0D5E-48DE-95A4-35EAF6068401}'
 $preview = '{42F71B69-0D5E-48DE-95A4-35EAF6068402}'
 $classes = 'Software\Classes'
 $localData = [Environment]::GetFolderPath('LocalApplicationData', 'Create')
-if (-not $localData) { throw 'Windows could not initialize LocalAppData for the current user profile.' }
+if (-not $localData) { $localData = $env:LOCALAPPDATA }
+if (-not $localData -or -not [IO.Path]::IsPathRooted($localData)) {
+    throw 'Windows did not supply a LocalAppData path for the current user profile.'
+}
 $stateDir = Join-Path $localData 'LitematicPreview'
 $journal = Join-Path $stateDir 'registration-v1.json'
 $hive = [Microsoft.Win32.Registry]::CurrentUser
