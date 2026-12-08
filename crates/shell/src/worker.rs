@@ -17,9 +17,40 @@ pub(crate) struct Request {
     pub mailbox: Mutex<Mailbox>,
 }
 
+// One bounded copy per selection, shared by resize generations. AgileReference
+// marshals the original STA stream and resolves the correct proxy on the reader.
+pub(crate) struct Input {
+    stream: AgileReference<IStream>,
+    data: std::sync::OnceLock<std::result::Result<Arc<[u8]>, HRESULT>>,
+    pub cancelled: AtomicBool,
+}
+impl Input {
+    pub fn new(stream: &IStream) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            stream: AgileReference::new(stream)?,
+            data: Default::default(),
+            cancelled: AtomicBool::new(false),
+        }))
+    }
+    fn bytes(&self) -> Option<&[u8]> {
+        if self.cancelled.load(SeqCst) {
+            return None;
+        }
+        self.data
+            .get_or_init(|| {
+                self.stream
+                    .resolve()
+                    .and_then(|s| read_stream(&s, &self.cancelled))
+                    .map_err(|e| e.code())
+            })
+            .as_ref()
+            .ok()
+            .map(AsRef::as_ref)
+    }
+}
 struct Work {
     request: Arc<Request>,
-    bytes: Arc<[u8]>,
+    input: Arc<Input>,
     size: u32,
     background: u32,
     module: HMODULE,
@@ -42,7 +73,7 @@ impl Drop for Work {
 // the apartment boundary.
 pub(crate) fn submit(
     request: Arc<Request>,
-    bytes: Arc<[u8]>,
+    input: Arc<Input>,
     size: u32,
     background: u32,
 ) -> Result<bool> {
@@ -65,7 +96,7 @@ pub(crate) fn submit(
         }
         let ctx = Box::into_raw(Box::new(Work {
             request,
-            bytes,
+            input,
             size,
             background,
             module,
@@ -85,7 +116,14 @@ unsafe extern "system" fn callback(instance: PTP_CALLBACK_INSTANCE, data: *mut c
     // The last COM object can disappear during this callback. Windows releases
     // this loader reference after the callback epilogue returns to the OS.
     FreeLibraryWhenCallbackReturns(instance, job.module);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job)));
+    let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+    if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job)));
+    }
+    drop(job); // release our agile reference while COM is initialized
+    if hr.is_ok() {
+        CoUninitialize();
+    }
 }
 
 fn run(job: &Work) {
@@ -93,8 +131,14 @@ fn run(job: &Work) {
     if req.cancel.load(SeqCst) {
         return;
     }
+    let Some(bytes) = job.input.bytes() else {
+        return;
+    };
+    if req.cancel.load(SeqCst) {
+        return;
+    }
     let engine = engine();
-    if let Ok(image) = engine.quick(&job.bytes, job.size.min(256), &req.cancel) {
+    if let Ok(image) = engine.quick(bytes, job.size.min(256), &req.cancel) {
         if !req.cancel.load(SeqCst) {
             req.mailbox.lock().unwrap_or_else(|e| e.into_inner()).quick =
                 Frame::new(&image, job.background).ok();
@@ -103,7 +147,7 @@ fn run(job: &Work) {
     if req.cancel.load(SeqCst) {
         return;
     }
-    if let Ok(image) = engine.render(&job.bytes, job.size, Quality::Detailed, &req.cancel) {
+    if let Ok(image) = engine.render(bytes, job.size, Quality::Detailed, &req.cancel) {
         if !req.cancel.load(SeqCst) {
             let frame = Frame::new(&image, job.background).ok();
             req.mailbox

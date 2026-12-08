@@ -8,13 +8,6 @@ use windows::Win32::UI::{Input::KeyboardAndMouse, WindowsAndMessaging::*};
 
 const TIMER: usize = 1;
 
-#[implement(
-    IInitializeWithStream,
-    IPreviewHandler,
-    IObjectWithSite,
-    IOleWindow,
-    Agile = false
-)]
 #[derive(Default)]
 pub(crate) struct Preview {
     source: Source,
@@ -22,13 +15,33 @@ pub(crate) struct Preview {
     rect: Cell<RECT>,
     site: RefCell<Option<IUnknown>>,
     pane: RefCell<Option<Rc<Pane>>>,
-    _lease: Lease,
+}
+impl Interfaces<4> for Preview {
+    const TABLES: [(GUID, *const c_void); 4] = [
+        (
+            IInitializeWithStream::IID,
+            &IInitializeWithStream_Vtbl::new::<Object<Self, 4>, 0>() as *const _ as _,
+        ),
+        (
+            IPreviewHandler::IID,
+            &IPreviewHandler_Vtbl::new::<Object<Self, 4>, -1>() as *const _ as _,
+        ),
+        (
+            IObjectWithSite::IID,
+            &IObjectWithSite_Vtbl::new::<Object<Self, 4>, -2>() as *const _ as _,
+        ),
+        (
+            IOleWindow::IID,
+            &IOleWindow_Vtbl::new::<Object<Self, 4>, -3>() as *const _ as _,
+        ),
+    ];
 }
 
 impl Preview {
     fn close(&self) {
         let old = self.pane.take();
         if let Some(pane) = old {
+            pane.input.cancelled.store(true, SeqCst);
             pane.cancel();
             let hwnd = pane.hwnd.get();
             if !hwnd.is_invalid() {
@@ -83,12 +96,12 @@ fn extent(r: RECT) -> Result<(i32, i32)> {
     let h = r.bottom.checked_sub(r.top).filter(|n| *n >= 0);
     w.zip(h).ok_or_else(|| E_INVALIDARG.into())
 }
-impl IInitializeWithStream_Impl for Preview_Impl {
+impl IInitializeWithStream_Impl for Object<Preview, 4> {
     fn Initialize(&self, stream: Ref<IStream>, _: u32) -> Result<()> {
         self.source.init(stream)
     }
 }
-impl IPreviewHandler_Impl for Preview_Impl {
+impl IPreviewHandler_Impl for Object<Preview, 4> {
     fn SetWindow(&self, parent: HWND, rect: *const RECT) -> Result<()> {
         let rect =
             unsafe { rect.as_ref().copied() }.ok_or_else(|| Error::from_hresult(E_POINTER))?;
@@ -112,17 +125,21 @@ impl IPreviewHandler_Impl for Preview_Impl {
         )
     }
     fn DoPreview(&self) -> Result<()> {
-        let bytes = self.source.bytes()?;
+        let stream = self.source.get()?;
         if self.parent.get().is_invalid() || self.hwnd().is_ok() {
             return Err(E_UNEXPECTED.into());
         }
-        let pane = Pane::open(bytes, self.parent.get(), self.rect.get())?;
+        let pane = Pane::open(
+            worker::Input::new(&stream)?,
+            self.parent.get(),
+            self.rect.get(),
+        )?;
         self.pane.replace(Some(pane));
         Ok(())
     }
     fn Unload(&self) -> Result<()> {
         self.close();
-        self.source.bytes.take();
+        self.source.stream.take();
         Ok(())
     }
     fn SetFocus(&self) -> Result<()> {
@@ -158,7 +175,7 @@ impl IPreviewHandler_Impl for Preview_Impl {
         }
     }
 }
-impl IObjectWithSite_Impl for Preview_Impl {
+impl IObjectWithSite_Impl for Object<Preview, 4> {
     fn SetSite(&self, site: Ref<IUnknown>) -> Result<()> {
         self.site.replace(site.as_ref().cloned());
         Ok(())
@@ -181,7 +198,7 @@ impl IObjectWithSite_Impl for Preview_Impl {
         unsafe { site.query(iid, out).ok() }
     }
 }
-impl IOleWindow_Impl for Preview_Impl {
+impl IOleWindow_Impl for Object<Preview, 4> {
     fn GetWindow(&self) -> Result<HWND> {
         self.hwnd()
     }
@@ -194,7 +211,7 @@ impl IOleWindow_Impl for Preview_Impl {
 // write to its own mailbox, even if the OS subsequently recycles the child HWND.
 struct Pane {
     hwnd: Cell<HWND>,
-    bytes: Arc<[u8]>,
+    input: Arc<worker::Input>,
     size: Cell<u32>,
     generation: RefCell<Arc<Request>>,
     submitted: Cell<bool>,
@@ -203,7 +220,7 @@ struct Pane {
     _lease: Lease,
 }
 impl Pane {
-    fn open(bytes: Arc<[u8]>, parent: HWND, rect: RECT) -> Result<Rc<Self>> {
+    fn open(input: Arc<worker::Input>, parent: HWND, rect: RECT) -> Result<Rc<Self>> {
         let (w, h) = extent(rect)?;
         unsafe {
             let hwnd = CreateWindowExW(
@@ -222,7 +239,7 @@ impl Pane {
             )?;
             let pane = Rc::new(Self {
                 hwnd: Cell::new(hwnd),
-                bytes,
+                input,
                 size: Cell::new(w.min(h).clamp(1, 2048) as u32),
                 generation: RefCell::default(),
                 submitted: Cell::new(false),
@@ -265,7 +282,7 @@ impl Pane {
             return;
         }
         if !self.submitted.get() {
-            match worker::submit(req.clone(), self.bytes.clone(), self.size.get(), unsafe {
+            match worker::submit(req.clone(), self.input.clone(), self.size.get(), unsafe {
                 GetSysColor(COLOR_WINDOW)
             }) {
                 Ok(submitted) => self.submitted.set(submitted),
@@ -371,6 +388,7 @@ unsafe extern "system" fn proc(
     let pane = Rc::from_raw(raw);
     match msg {
         WM_NCDESTROY => {
+            pane.input.cancelled.store(true, SeqCst);
             pane.cancel();
             pane.hwnd.set(HWND::default());
             let _ = RemoveWindowSubclass(hwnd, Some(proc), id);

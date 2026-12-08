@@ -65,6 +65,11 @@ mod smoke {
         let source: IInitializeWithStream = class.CreateInstance(None)?;
         drop(class);
         assert_eq!(unload(), S_FALSE);
+        // The server exposes classic COM only. Detached WinRT weak-reference
+        // objects could otherwise retain vtables after DllCanUnloadNow succeeds.
+        let weak_source = GUID::from_u128(0x00000038_0000_0000_c000_000000000046);
+        assert_eq!(source.query(&weak_source, &mut raw), E_NOINTERFACE);
+        assert!(raw.is_null());
         let stream = SHCreateMemStream(Some(&data)).unwrap();
         source.Initialize(&stream, 0)?;
         assert_eq!(
@@ -176,9 +181,8 @@ mod smoke {
                 }
                 "Detailed schematic preview" => {
                     let detailed = painted(child, actual)?;
-                    assert_ne!(
-                        quick.as_deref().expect("missing quick repaint"),
-                        detailed.as_slice(),
+                    assert!(
+                        quick.as_deref().expect("missing quick repaint") != detailed.as_slice(),
                         "detail and quick paints are identical"
                     );
                     break;

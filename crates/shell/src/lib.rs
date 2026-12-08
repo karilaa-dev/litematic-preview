@@ -3,6 +3,8 @@
 #![allow(non_snake_case)] // Native COM method names.
 
 mod bitmap;
+mod com;
+use com::{Interfaces, Object};
 mod preview;
 mod worker;
 
@@ -80,20 +82,22 @@ pub unsafe extern "system" fn DllGetClassObject(
     if *clsid != CLSID_THUMBNAIL && *clsid != CLSID_PREVIEW {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
-    let factory: IClassFactory = Factory {
+    let factory = Object::create(Factory {
         thumb: *clsid == CLSID_THUMBNAIL,
-        _lease: Lease::default(),
-    }
-    .into();
+    });
     factory.query(iid, out)
 }
 
-#[implement(IClassFactory, Agile = false)]
 struct Factory {
     thumb: bool,
-    _lease: Lease,
 }
-impl IClassFactory_Impl for Factory_Impl {
+impl Interfaces<1> for Factory {
+    const TABLES: [(GUID, *const c_void); 1] = [(
+        IClassFactory::IID,
+        &IClassFactory_Vtbl::new::<Object<Self, 1>, 0>() as *const _ as _,
+    )];
+}
+impl IClassFactory_Impl for Object<Factory, 1> {
     fn CreateInstance(
         &self,
         outer: Ref<IUnknown>,
@@ -111,10 +115,10 @@ impl IClassFactory_Impl for Factory_Impl {
             if !outer.is_null() {
                 return Err(CLASS_E_NOAGGREGATION.into());
             }
-            let object: IInitializeWithStream = if self.thumb {
-                Thumbnail::default().into()
+            let object = if self.thumb {
+                Object::create(Thumbnail::default())
             } else {
-                preview::Preview::default().into()
+                Object::create(preview::Preview::default())
             };
             object.query(iid, out).ok()
         }
@@ -134,33 +138,33 @@ impl IClassFactory_Impl for Factory_Impl {
 
 #[derive(Default)]
 struct Source {
-    bytes: RefCell<Option<Arc<[u8]>>>,
-    reading: Cell<bool>,
+    stream: RefCell<Option<IStream>>,
 }
 impl Source {
     fn init(&self, stream: Ref<IStream>) -> Result<()> {
         let stream = stream.ok()?;
-        if self.bytes.borrow().is_some() || self.reading.replace(true) {
+        if self.stream.borrow().is_some() {
             return Err(ERROR_ALREADY_INITIALIZED.to_hresult().into());
         }
-        let result = read_stream(stream);
-        self.reading.set(false);
-        self.bytes.replace(Some(result?));
+        self.stream.replace(Some(stream.clone()));
         Ok(())
     }
-    fn bytes(&self) -> Result<Arc<[u8]>> {
-        self.bytes
+    fn get(&self) -> Result<IStream> {
+        self.stream
             .borrow()
             .clone()
             .ok_or_else(|| E_UNEXPECTED.into())
     }
 }
 
-fn read_stream(stream: &IStream) -> Result<Arc<[u8]>> {
+fn read_stream(stream: &IStream, cancel: &AtomicBool) -> Result<Arc<[u8]>> {
     const LIMIT: usize = litematic_engine::MAX_INPUT;
     let mut bytes = Vec::new();
     let mut chunk = [0; 32768];
     loop {
+        if cancel.load(SeqCst) {
+            return Err(E_ABORT.into());
+        }
         let mut count = 0;
         let hr = unsafe {
             stream.Read(
@@ -185,51 +189,91 @@ fn read_stream(stream: &IStream) -> Result<Arc<[u8]>> {
     Ok(bytes.into())
 }
 
-#[implement(IInitializeWithStream, IThumbnailProvider, Agile = false)]
 #[derive(Default)]
 struct Thumbnail {
     source: Source,
-    _lease: Lease,
+    read: std::cell::OnceCell<Result<Arc<[u8]>>>,
 }
-
-impl IInitializeWithStream_Impl for Thumbnail_Impl {
+impl Interfaces<2> for Thumbnail {
+    const TABLES: [(GUID, *const c_void); 2] = [
+        (
+            IInitializeWithStream::IID,
+            &IInitializeWithStream_Vtbl::new::<Object<Self, 2>, 0>() as *const _ as _,
+        ),
+        (
+            IThumbnailProvider::IID,
+            &IThumbnailProvider_Vtbl::new::<Object<Self, 2>, -1>() as *const _ as _,
+        ),
+    ];
+}
+impl IInitializeWithStream_Impl for Object<Thumbnail, 2> {
     fn Initialize(&self, stream: Ref<IStream>, _: u32) -> Result<()> {
         self.source.init(stream)
     }
 }
-impl IThumbnailProvider_Impl for Thumbnail_Impl {
+impl IThumbnailProvider_Impl for Object<Thumbnail, 2> {
     fn GetThumbnail(&self, cx: u32, out: *mut HBITMAP, alpha: *mut WTS_ALPHATYPE) -> Result<()> {
-        if out.is_null() || alpha.is_null() {
-            return Err(E_POINTER.into());
-        }
-        unsafe {
-            *out = HBITMAP::default();
-            *alpha = WTSAT_UNKNOWN;
-        }
-        if cx == 0 {
-            return Err(E_INVALIDARG.into());
-        }
-        let bytes = self.source.bytes()?;
-        let image = engine()
-            .render(&bytes, cx.min(2048), Quality::Fast, &AtomicBool::new(false))
-            .map_err(|_| Error::from_hresult(E_FAIL))?;
-        let bitmap = bitmap::thumbnail(&image)?;
-        unsafe {
-            *out = bitmap;
-            *alpha = WTSAT_ARGB;
-        }
-        Ok(())
+        thumbnail_output(out, alpha, || {
+            if cx == 0 {
+                return Err(E_INVALIDARG.into());
+            }
+            let stream = self.source.get()?;
+            let cancel = AtomicBool::new(false);
+            let bytes = self
+                .read
+                .get_or_init(|| read_stream(&stream, &cancel))
+                .as_ref()
+                .map_err(|e| Error::from_hresult(e.code()))?;
+            let image = engine()
+                .render(bytes, cx.min(2048), Quality::Fast, &cancel)
+                .map_err(|_| Error::from_hresult(E_FAIL))?;
+            bitmap::thumbnail(&image)
+        })
     }
+}
+
+fn thumbnail_output(
+    out: *mut HBITMAP,
+    alpha: *mut WTS_ALPHATYPE,
+    render: impl FnOnce() -> Result<HBITMAP>,
+) -> Result<()> {
+    if out.is_null() || alpha.is_null() {
+        return Err(E_POINTER.into());
+    }
+    unsafe {
+        *out = HBITMAP::default();
+        *alpha = WTSAT_UNKNOWN;
+    }
+    let bitmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(render))
+        .map_err(|_| Error::from_hresult(E_FAIL))??;
+    unsafe {
+        *out = bitmap;
+        *alpha = WTSAT_ARGB;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn panicking_renderer_leaves_empty_bitmap_and_error() {
+        let mut bitmap = HBITMAP(42usize as _);
+        let mut alpha = WTSAT_ARGB;
+        let err = thumbnail_output(&mut bitmap, &mut alpha, || panic!("injected")).unwrap_err();
+        assert_eq!(err.code(), E_FAIL);
+        assert!(bitmap.is_invalid());
+        assert_eq!(alpha, WTSAT_UNKNOWN);
+    }
+
     #[implement(IStream, Agile = false)]
-    struct ChunkStream(Cell<u8>);
+    struct ChunkStream(std::rc::Rc<Cell<u8>>, u32);
     impl ISequentialStream_Impl for ChunkStream_Impl {
         fn Read(&self, pv: *mut c_void, cb: u32, count: *mut u32) -> HRESULT {
+            if unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } != self.1 {
+                return RPC_E_WRONG_THREAD;
+            }
             let i = self.0.get();
             if cb == 0 || pv.is_null() || count.is_null() || i > 2 {
                 return E_INVALIDARG;
@@ -280,7 +324,82 @@ mod tests {
     }
     #[test]
     fn nonseekable_stream_with_successful_short_reads_and_partial_eof() {
-        let stream: IStream = ChunkStream(Cell::new(0)).into();
-        assert_eq!(read_stream(&stream).unwrap().as_ref(), b"abc");
+        let stream: IStream = ChunkStream(Default::default(), unsafe {
+            windows::Win32::System::Threading::GetCurrentThreadId()
+        })
+        .into();
+        assert_eq!(
+            read_stream(&stream, &AtomicBool::new(false))
+                .unwrap()
+                .as_ref(),
+            b"abc"
+        );
+    }
+    #[test]
+    fn initialize_and_do_preview_return_before_stream_io() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let reads = std::rc::Rc::new(Cell::new(0));
+            let stream: IStream = ChunkStream(
+                reads.clone(),
+                windows::Win32::System::Threading::GetCurrentThreadId(),
+            )
+            .into();
+            let host = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Test host"),
+                WS_POPUP,
+                0,
+                0,
+                80,
+                80,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 64,
+            };
+            let source = Object::create(preview::Preview::default())
+                .cast::<IInitializeWithStream>()
+                .unwrap();
+            source.Initialize(&stream, 0).unwrap();
+            let preview = source.cast::<IPreviewHandler>().unwrap();
+            preview.SetWindow(host, &rect).unwrap();
+            preview.DoPreview().unwrap();
+            assert_eq!(reads.get(), 0);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while reads.get() != 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not read via the owning STA"
+                );
+                let mut msg = MSG::default();
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            preview.Unload().unwrap();
+            drop((preview, stream, source));
+            DestroyWindow(host).unwrap();
+            while LIVE.load(SeqCst) != 0 {
+                assert!(Instant::now() < deadline, "worker did not retire");
+                let mut msg = MSG::default();
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            CoUninitialize();
+        }
     }
 }
