@@ -153,6 +153,57 @@ fn write_castle(dir: &std::path::Path, name: &str, n: i32) -> Result<()> {
     Ok(())
 }
 
+/// The same castle as a Sponge v3 `.schem`, as written by WorldEdit 7.3+.
+fn write_sponge(dir: &std::path::Path, name: &str, n: i32) -> Result<()> {
+    use fastnbt::{nbt, ByteArray, IntArray, SerOpts};
+    let h = n / 4 + 3 * (n / 10).max(2) + 2;
+    let palette = [
+        "air",
+        "grass_block[snowy=false]",
+        "stone_bricks",
+        "oxidized_copper",
+        "oak_planks",
+        "glass",
+        "red_terracotta",
+        "gravel",
+        "poppy",
+    ];
+    let mut entries = std::collections::HashMap::new();
+    for (i, block) in palette.iter().enumerate() {
+        entries.insert(format!("minecraft:{block}"), fastnbt::Value::Int(i as i32));
+    }
+    // Every index is below 128, so each varint is a single byte.
+    let mut data = Vec::with_capacity((n * n * h) as usize);
+    for y in 0..h {
+        for z in 0..n {
+            for x in 0..n {
+                data.push(castle(x, y, z, n) as i8);
+            }
+        }
+    }
+    let (w, l, hh) = (n as i16, n as i16, h as i16);
+    let doc = nbt!({
+        "Schematic": {
+            "Version": 3,
+            "DataVersion": 3955,
+            "Width": w, "Height": hh, "Length": l,
+            "Offset": IntArray::new(vec![0, 0, 0]),
+            "Metadata": {"Name": name},
+            "Blocks": {
+                "Palette": fastnbt::Value::Compound(entries),
+                "Data": ByteArray::new(data),
+                "BlockEntities": [],
+            },
+        }
+    });
+    let path = dir.join(format!("{name}.schem"));
+    let mut gz = GzEncoder::new(File::create(&path)?, Compression::default());
+    gz.write_all(&fastnbt::to_bytes_with_opts(&doc, SerOpts::new())?)?;
+    gz.finish()?;
+    println!("{} {n}x{h}x{n}", path.display());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let out = PathBuf::from(
         std::env::args_os()
@@ -163,5 +214,6 @@ fn main() -> Result<()> {
     for (name, size) in [("small", 23), ("medium", 63), ("large", 151)] {
         write_castle(&out, name, size)?;
     }
+    write_sponge(&out, "castle-sponge", 63)?;
     Ok(())
 }

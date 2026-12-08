@@ -264,3 +264,43 @@ fn quick_decodes_scene_when_preview_missing_or_invalid() {
         assert!(scene.preview.is_none());
     }
 }
+
+#[test]
+fn stats_count_non_air_blocks_with_region_overrides() {
+    use litematic_core::{BlockState, Blocks, Region, Scene, SceneStats};
+    use std::collections::BTreeMap;
+    let state = |name: &str| BlockState {
+        name: name.into(),
+        properties: BTreeMap::new(),
+    };
+    let scene = Scene {
+        version: 7,
+        data_version: 3955,
+        palette: vec![state("minecraft:air"), state("minecraft:stone")],
+        preview: None,
+        regions: vec![
+            // 2x2x2 solid (8 blocks) at [0..2, 0..2, 0..2]
+            Region {
+                name: "A".into(),
+                min: [0, 0, 0],
+                size: [2, 2, 2],
+                blocks: Blocks::U8(vec![1; 8]),
+            },
+            // Later region overlaps [1, 0, 0] with air and adds [2, 0, 0] as stone.
+            Region {
+                name: "B".into(),
+                min: [1, 0, 0],
+                size: [2, 1, 1],
+                blocks: Blocks::U8(vec![0, 1]),
+            },
+        ],
+    };
+    // 8 - 1 (overridden with air) + 1 (new stone) = 8 blocks; bounding size 3x2x2.
+    assert_eq!(
+        scene.stats(),
+        SceneStats {
+            blocks: 8,
+            size: [3, 2, 2],
+        }
+    );
+}

@@ -1,5 +1,7 @@
-//! Bounded reader for the flattened block-state format used by Litematica v5–7.
+//! Bounded readers for the flattened block-state formats used by Litematica
+//! v5–7 (`.litematic`) and Sponge schematics v1–3 (`.schem`).
 mod nbt;
+mod sponge;
 
 use anyhow::{ensure, Context, Result};
 use fastnbt::borrow::LongArray;
@@ -96,6 +98,12 @@ pub struct Preview {
     pub rgba: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneStats {
+    pub blocks: u64,
+    pub size: [u32; 3],
+}
+
 #[derive(Debug)]
 pub struct Scene {
     pub version: i32,
@@ -125,6 +133,60 @@ impl Scene {
             }
         }
         Some((min, max))
+    }
+
+    /// Non-air block count (respecting region overrides) and enclosing X × Y × Z dimensions.
+    pub fn stats(&self) -> SceneStats {
+        let Some((min, max)) = self.bounds() else {
+            return SceneStats::default();
+        };
+        let size = std::array::from_fn(|i| (i64::from(max[i]) - i64::from(min[i]) + 1) as u32);
+        let mut blocks = 0u64;
+        for (i, r) in self.regions.iter().enumerate() {
+            let later: Vec<&Region> = self.regions[i + 1..]
+                .iter()
+                .filter(|b| {
+                    (0..3).all(|k| {
+                        i64::from(r.min[k]) < i64::from(b.min[k]) + i64::from(b.size[k])
+                            && i64::from(b.min[k]) < i64::from(r.min[k]) + i64::from(r.size[k])
+                    })
+                })
+                .collect();
+            if later.is_empty() {
+                blocks += match &r.blocks {
+                    Blocks::U8(v) => v.iter().filter(|&&b| b != 0).count() as u64,
+                    Blocks::U16(v) => v.iter().filter(|&&b| b != 0).count() as u64,
+                };
+                continue;
+            }
+            let [sx, sy, sz] = r.size.map(|n| n as usize);
+            for y in 0..sy {
+                let wy = r.min[1] + y as i32;
+                let yb = y * sz * sx;
+                for z in 0..sz {
+                    let wz = r.min[2] + z as i32;
+                    let zb = yb + z * sx;
+                    for x in 0..sx {
+                        if r.blocks.get(zb + x) == 0 {
+                            continue;
+                        }
+                        let wx = r.min[0] + x as i32;
+                        let covered = later.iter().any(|b| {
+                            wx >= b.min[0]
+                                && i64::from(wx) < i64::from(b.min[0]) + i64::from(b.size[0])
+                                && wy >= b.min[1]
+                                && i64::from(wy) < i64::from(b.min[1]) + i64::from(b.size[1])
+                                && wz >= b.min[2]
+                                && i64::from(wz) < i64::from(b.min[2]) + i64::from(b.size[2])
+                        });
+                        if !covered {
+                            blocks += 1;
+                        }
+                    }
+                }
+            }
+        }
+        SceneStats { blocks, size }
     }
 
     /// Approximate resident heap size for the scene-cache budget.
@@ -258,6 +320,9 @@ fn decode_preview(bytes: &[u8]) -> Option<Preview> {
 /// Extract the optional saved image without deserializing the voxel grid.
 pub fn embedded(bytes: &[u8], cancel: &AtomicBool) -> Result<Option<Preview>> {
     let nbt = inflate(bytes, cancel)?;
+    if sponge::is_sponge(&nbt, cancel) {
+        return Ok(None);
+    }
     let validated = nbt::validate(&nbt, cancel)?;
     check_cancel(cancel)?;
     Ok(validated.preview.and_then(decode_preview))
@@ -273,6 +338,9 @@ pub enum Quick {
 /// The fallback reuses the same admitted, inflated NBT.
 pub fn parse_quick(bytes: &[u8], cancel: &AtomicBool) -> Result<Quick> {
     let nbt = inflate(bytes, cancel)?;
+    if sponge::is_sponge(&nbt, cancel) {
+        return sponge::parse(&nbt, cancel).map(Quick::Scene);
+    }
     let validated = nbt::validate(&nbt, cancel)?;
     check_cancel(cancel)?;
     match validated.preview.and_then(decode_preview) {
@@ -283,6 +351,9 @@ pub fn parse_quick(bytes: &[u8], cancel: &AtomicBool) -> Result<Quick> {
 
 pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Scene> {
     let nbt = inflate(bytes, cancel)?;
+    if sponge::is_sponge(&nbt, cancel) {
+        return sponge::parse(&nbt, cancel);
+    }
     let validated = nbt::validate(&nbt, cancel)?;
     check_cancel(cancel)?;
     let preview = validated.preview.and_then(decode_preview);

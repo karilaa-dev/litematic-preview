@@ -10,7 +10,7 @@ use std::{
 };
 
 const USAGE: &str = "\
-Generate isometric images of Litematica schematics
+Generate isometric images of Minecraft schematics (.litematic, .schem)
 
 Usage:
   litematic-preview render <INPUT> <OUTPUT> [--size <N>] [--quality <fast|detailed>]

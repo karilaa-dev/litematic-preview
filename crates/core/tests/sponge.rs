@@ -1,0 +1,208 @@
+use fastnbt::{nbt, ByteArray, IntArray, SerOpts, Value};
+use flate2::{write::GzEncoder, Compression};
+use litematic_core::{embedded, parse, parse_quick, Quick};
+use std::{io::Write, sync::atomic::AtomicBool};
+
+static RUN: AtomicBool = AtomicBool::new(false);
+
+fn emit(v: &Value, root: &str) -> Vec<u8> {
+    let raw = fastnbt::to_bytes_with_opts(v, SerOpts::new().root_name(root)).unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(&raw).unwrap();
+    gz.finish().unwrap()
+}
+
+fn varints(values: &[u32]) -> ByteArray {
+    let mut out = Vec::new();
+    for &v in values {
+        let mut v = v;
+        loop {
+            let b = (v & 0x7F) as i8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | -128);
+        }
+    }
+    ByteArray::new(out)
+}
+
+// 2 × 2 × 2: X first, then Z, then Y. Index 200 needs a two-byte varint.
+const DATA: [u32; 8] = [1, 0, 200, 0, 0, 0, 0, 1];
+
+fn v2() -> Value {
+    nbt!({
+        "Version": 2,
+        "DataVersion": 3955,
+        "Width": 2i16, "Height": 2i16, "Length": 2i16,
+        "Offset": IntArray::new(vec![5, -3, 7]),
+        "PaletteMax": 3,
+        "Palette": {
+            "minecraft:air": 0,
+            "minecraft:oak_stairs[facing=east,half=bottom]": 1,
+            "stone": 200,
+        },
+        "BlockData": varints(&DATA),
+        "BlockEntities": [],
+    })
+}
+
+fn check(scene: &litematic_core::Scene) {
+    assert_eq!(scene.bounds(), Some(([5, -3, 7], [6, -2, 8])));
+    let at = |x, y, z| &scene.palette[scene.block_at([5 + x, -3 + y, 7 + z]) as usize];
+    let stairs = at(0, 0, 0);
+    assert_eq!(stairs.name, "minecraft:oak_stairs");
+    assert_eq!(stairs.properties["facing"], "east");
+    assert_eq!(at(0, 0, 1).name, "minecraft:stone");
+    assert_eq!(at(1, 0, 0).name, "minecraft:air");
+    assert_eq!(at(1, 1, 1).name, "minecraft:oak_stairs");
+}
+
+#[test]
+fn reads_v2_with_named_root() {
+    let bytes = emit(&v2(), "Schematic");
+    check(&parse(&bytes, &RUN).unwrap());
+    assert!(embedded(&bytes, &RUN).unwrap().is_none());
+    assert!(matches!(
+        parse_quick(&bytes, &RUN).unwrap(),
+        Quick::Scene(_)
+    ));
+    // Some writers leave the root unnamed.
+    check(&parse(&emit(&v2(), ""), &RUN).unwrap());
+}
+
+#[test]
+fn reads_v3_nested_blocks_container() {
+    let doc = nbt!({
+        "Schematic": {
+            "Version": 3,
+            "DataVersion": 4189,
+            "Width": 2i16, "Height": 2i16, "Length": 2i16,
+            "Offset": IntArray::new(vec![5, -3, 7]),
+            "Metadata": {"Name": "test", "Date": 0i64},
+            "Blocks": {
+                "Palette": {
+                    "minecraft:air": 0,
+                    "minecraft:oak_stairs[facing=east,half=bottom]": 1,
+                    "minecraft:stone": 200,
+                },
+                "Data": varints(&DATA),
+                "BlockEntities": [{"Id": "minecraft:chest", "Pos": IntArray::new(vec![0, 0, 0])}],
+            },
+            "Biomes": {
+                "Palette": {"minecraft:plains": 0},
+                "Data": varints(&[0; 4]),
+            },
+        }
+    });
+    check(&parse(&emit(&doc, ""), &RUN).unwrap());
+}
+
+#[test]
+fn rejects_malformed_sponge_data() {
+    let bad = |f: &dyn Fn(&mut std::collections::HashMap<String, Value>)| {
+        let mut doc = v2();
+        let Value::Compound(map) = &mut doc else {
+            unreachable!()
+        };
+        f(map);
+        parse(&emit(&doc, "Schematic"), &RUN).is_err()
+    };
+    assert!(bad(&|m| {
+        m.insert("BlockData".into(), Value::ByteArray(varints(&DATA[..7])));
+    }));
+    assert!(bad(&|m| {
+        m.insert(
+            "BlockData".into(),
+            Value::ByteArray(varints(&[1, 0, 5, 0, 0, 0, 0, 1])),
+        );
+    }));
+    assert!(bad(&|m| {
+        m.insert("BlockData".into(), Value::ByteArray(varints(&[0; 9])));
+    }));
+    assert!(bad(&|m| {
+        m.insert("Version".into(), Value::Int(4));
+    }));
+    assert!(bad(&|m| {
+        m.insert("DataVersion".into(), Value::Int(1343));
+    }));
+    assert!(bad(&|m| {
+        m.remove("Width");
+    }));
+    assert!(bad(&|m| {
+        m.insert("Width".into(), Value::Short(0));
+    }));
+    assert!(bad(&|m| {
+        m.insert("Width".into(), Value::Short(-1));
+        m.insert("Height".into(), Value::Short(-1));
+        m.insert("Length".into(), Value::Short(-1));
+    }));
+    // Offset overflow / outside supported world bounds.
+    assert!(bad(&|m| {
+        m.insert(
+            "Offset".into(),
+            Value::IntArray(IntArray::new(vec![i32::MAX, 0, 0])),
+        );
+    }));
+    assert!(bad(&|m| {
+        m.insert(
+            "Offset".into(),
+            Value::IntArray(IntArray::new(vec![40_000_000, 0, 0])),
+        );
+    }));
+    // Duplicate palette index.
+    assert!(bad(&|m| {
+        m.insert(
+            "Palette".into(),
+            nbt!({"minecraft:air": 0, "minecraft:stone": 1, "minecraft:dirt": 1}),
+        );
+    }));
+    // Empty property key or value.
+    assert!(bad(&|m| {
+        m.insert(
+            "Palette".into(),
+            nbt!({"minecraft:air": 0, "minecraft:stone[=foo]": 1}),
+        );
+    }));
+    // 5-byte varint with high bits set in the 5th byte (overflows u32).
+    assert!(bad(&|m| {
+        let mut raw = vec![-128i8, -128, -128, -128, 0x10];
+        raw.extend(std::iter::repeat_n(0i8, 7));
+        m.insert("BlockData".into(), Value::ByteArray(ByteArray::new(raw)));
+    }));
+}
+
+#[test]
+fn reads_v1_without_optional_fields_and_normalizes_air_variants() {
+    let doc = nbt!({
+        "Version": 1,
+        "Width": 2i16, "Height": 1i16, "Length": 2i16,
+        "Palette": {
+            "minecraft:cave_air": 0,
+            "minecraft:void_air": 1,
+            "minecraft:structure_void": 2,
+            "minecraft:stone": 3,
+        },
+        "BlockData": varints(&[0, 1, 2, 3]),
+    });
+    let scene = parse(&emit(&doc, "Schematic"), &RUN).unwrap();
+    assert_eq!(scene.version, 1);
+    assert_eq!(scene.data_version, 1519);
+    assert_eq!(scene.bounds(), Some(([0, 0, 0], [1, 0, 1])));
+    assert_eq!(scene.block_at([0, 0, 0]), 0);
+    assert_eq!(scene.block_at([1, 0, 0]), 0);
+    assert_eq!(scene.block_at([0, 0, 1]), 0);
+    assert_eq!(
+        scene.palette[scene.block_at([1, 0, 1]) as usize].name,
+        "minecraft:stone"
+    );
+    assert_eq!(
+        scene.stats(),
+        litematic_core::SceneStats {
+            blocks: 1,
+            size: [2, 1, 2],
+        }
+    );
+}
