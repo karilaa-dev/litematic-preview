@@ -63,6 +63,18 @@ jobs:
           ./dist/scripts/uninstall.ps1
           if (Test-Path 'HKCU:\Software\Classes\.litematic\shellex') { throw 'Registration rollback failed' }
           if ([Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.litematic','','') -ne 'Fixture.Open') { throw 'Lost association during uninstall' }
+
+          # Reinstall over existing handlers, then simulate another installer
+          # claiming the thumbnail association while ours is active.
+          $previewKey = 'Software\Classes\.litematic\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}'
+          $thumbKey = 'Software\Classes\.litematic\shellex\{e357fccd-a995-4576-b01f-234630154e96}'
+          $root = [Microsoft.Win32.Registry]::CurrentUser
+          $k = $root.CreateSubKey($previewKey); $k.SetValue('','PriorPreview'); $k.Dispose()
+          ./dist/scripts/install.ps1
+          $k = $root.CreateSubKey($thumbKey); $k.SetValue('','LaterThumbnail'); $k.Dispose()
+          ./dist/scripts/uninstall.ps1
+          if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$previewKey",'','') -ne 'PriorPreview') { throw 'Lost existing preview registration' }
+          if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$thumbKey",'','') -ne 'LaterThumbnail') { throw 'Overwrote newer thumbnail registration' }
       - uses: actions/upload-artifact@v4
         with:
           name: litematic-preview-windows-x64

@@ -808,6 +808,7 @@ dependencies = [
  "litematic-render",
  "lru",
  "tempfile",
+ "windows 0.62.2",
 ]
 
 [[package]]

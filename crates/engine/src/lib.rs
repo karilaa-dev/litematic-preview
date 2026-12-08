@@ -1,4 +1,6 @@
 mod disk;
+#[cfg(windows)]
+mod windows_cache;
 
 use anyhow::{anyhow, ensure, Result};
 use litematic_core::{parse, Scene};
@@ -17,7 +19,7 @@ use std::{
 };
 
 pub const MAX_SIDE: u32 = 2048;
-pub const MAX_INPUT: usize = 32 << 20;
+pub const MAX_INPUT: usize = litematic_core::MAX_COMPRESSED_BYTES;
 const RENDER_VERSION: &str = concat!("isometric-1/", env!("CARGO_PKG_VERSION"));
 
 pub fn asset_path() -> PathBuf {
@@ -29,25 +31,12 @@ pub fn asset_path() -> PathBuf {
     base.join("LitematicPreview").join("assets.pack")
 }
 
+#[cfg(not(windows))]
 fn default_cache() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let local = PathBuf::from(env::var_os("LOCALAPPDATA")?);
-        Some(
-            local
-                .parent()?
-                .join("LocalLow")
-                .join("LitematicPreview")
-                .join("images-v1"),
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        let base = env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))?;
-        Some(base.join("LitematicPreview").join("images-v1"))
-    }
+    let base = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))?;
+    Some(base.join("LitematicPreview").join("images-v1"))
 }
 
 struct Cache<K: Hash + Eq, V> {
@@ -143,10 +132,26 @@ pub struct Timings {
     pub hit: &'static str,
     pub adapter: String,
 }
+fn image_key(source: &[u8; 32], revision: &str, quality: Quality, size: u32) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(source);
+    hash.update(format!("{RENDER_VERSION}/{revision}/{quality:?}/{size}").as_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
 struct Work {
     renderer: Option<(String, Renderer)>,
     scenes: Cache<[u8; 32], Scene>,
     meshes: Cache<([u8; 32], String, Quality), Mesh>,
+}
+impl Default for Work {
+    fn default() -> Self {
+        Self {
+            renderer: None,
+            scenes: Cache::new(48 << 20),
+            meshes: Cache::new(64 << 20),
+        }
+    }
 }
 pub struct Engine {
     gate: Gate,
@@ -154,26 +159,38 @@ pub struct Engine {
     images: Mutex<Cache<String, Image>>,
     assets: Option<PathBuf>,
     disk: Option<PathBuf>,
+    readonly_disk: Option<PathBuf>,
 }
 impl Default for Engine {
     fn default() -> Self {
-        Self::new(Some(asset_path()), default_cache())
+        #[cfg(windows)]
+        let (primary, readonly) = windows_cache::directories();
+        #[cfg(not(windows))]
+        let (primary, readonly) = (default_cache(), None);
+        Self {
+            readonly_disk: readonly,
+            ..Self::new(Some(asset_path()), primary)
+        }
     }
 }
 impl Engine {
     pub fn new(assets: Option<PathBuf>, disk: Option<PathBuf>) -> Self {
         Self {
             gate: Gate::default(),
-            work: Mutex::new(Work {
-                renderer: None,
-                scenes: Cache::new(48 << 20),
-                meshes: Cache::new(64 << 20),
-            }),
+            work: Mutex::new(Work::default()),
+            readonly_disk: None,
             images: Mutex::new(Cache::new(24 << 20)),
             assets,
             disk,
         }
     }
+    fn disk_image(&self, key: &str, size: u32) -> Option<Image> {
+        self.disk
+            .iter()
+            .chain(self.readonly_disk.iter())
+            .find_map(|dir| disk::read(dir, key, size))
+    }
+
     pub fn global() -> &'static Self {
         static ENGINE: OnceLock<Engine> = OnceLock::new();
         ENGINE.get_or_init(Self::default)
@@ -216,31 +233,47 @@ impl Engine {
                 revision = id;
             }
         }
-        let mut hash = blake3::Hasher::new();
-        hash.update(&source);
-        hash.update(format!("{RENDER_VERSION}/{revision}/{quality:?}/{size}").as_bytes());
-        let key = hash.finalize().to_hex().to_string();
+        let key = image_key(&source, &revision, quality, size);
         let mut times = Timings::default();
-        if let Some(img) = self.images.lock().unwrap().get(&key) {
-            times.hit = "memory image";
-            times.lookup = start.elapsed();
-            times.total = times.lookup;
-            return Ok((img, times));
+        // Prevhost and the thumbnail surrogate may be different processes.
+        // Probe common icon sizes before queuing preview work behind a renderer.
+        let sizes = [size, 256, 96, 128, 48, 64, 32, 512];
+        for &side in if quick { &sizes[..] } else { &sizes[..1] } {
+            let candidate = image_key(&source, &revision, quality, side);
+            let memory = self.images.lock().unwrap().get(&candidate);
+            let hit = if let Some(img) = memory {
+                Some((img, "memory image"))
+            } else if quick {
+                self.disk_image(&candidate, side)
+                    .map(|img| (Arc::new(img), "disk image"))
+            } else {
+                None
+            };
+            if let Some((img, kind)) = hit {
+                times.hit = kind;
+                times.lookup = start.elapsed();
+                times.total = times.lookup;
+                return Ok((img, times));
+            }
         }
         let _permit = self
             .gate
             .enter(quick || quality == Quality::Detailed, cancel)?;
-        let mut work = self
-            .work
-            .lock()
-            .map_err(|_| anyhow!("render engine failed"))?;
+        let mut work = self.work.lock().unwrap_or_else(|err| {
+            // An adapter panic is contained at the COM boundary. Recreate the
+            // device and its dependent caches on the next request.
+            let mut work = err.into_inner();
+            *work = Work::default();
+            self.work.clear_poison();
+            work
+        });
         if let Some(img) = self.images.lock().unwrap().get(&key) {
             times.hit = "memory image";
             times.lookup = start.elapsed();
             times.total = times.lookup;
             return Ok((img, times));
         }
-        if let Some(img) = self.disk.as_ref().and_then(|d| disk::read(d, &key, size)) {
+        if let Some(img) = self.disk_image(&key, size) {
             let img = Arc::new(img);
             self.images
                 .lock()
@@ -256,7 +289,27 @@ impl Engine {
         let scene = match work.scenes.get(&source) {
             Some(scene) => scene,
             None => {
-                let scene = Arc::new(parse(bytes, cancel)?);
+                let scene = if quick {
+                    match litematic_core::parse_quick(bytes, cancel)? {
+                        litematic_core::Quick::Preview(p) => {
+                            times.parse = t.elapsed();
+                            times.hit = "embedded";
+                            times.total = start.elapsed();
+                            return Ok((
+                                Arc::new(Image {
+                                    width: p.width,
+                                    height: p.height,
+                                    rgba: p.rgba,
+                                }),
+                                times,
+                            ));
+                        }
+                        litematic_core::Quick::Scene(scene) => scene,
+                    }
+                } else {
+                    parse(bytes, cancel)?
+                };
+                let scene = Arc::new(scene);
                 work.scenes.put(source, scene.clone(), scene.size_bytes());
                 scene
             }
@@ -384,6 +437,30 @@ mod tests {
             drop(first);
         });
         assert_eq!(order.into_inner().unwrap(), [true, false]);
+    }
+
+    #[test]
+    fn quick_reuses_another_surrogates_smaller_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"existing source revision";
+        let key = image_key(
+            blake3::hash(bytes).as_bytes(),
+            "builtin-1",
+            Quality::Fast,
+            96,
+        );
+        let image = Image {
+            width: 96,
+            height: 96,
+            rgba: vec![42; 96 * 96 * 4],
+        };
+        disk::write(dir.path(), &key, &image).unwrap();
+        let engine = Engine::new(None, Some(dir.path().to_owned()));
+        let (hit, t) = engine
+            .measured(bytes, 256, Quality::Fast, true, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!((hit.width, hit.height, t.hit), (96, 96, "disk image"));
+        assert_eq!(hit.rgba, image.rgba);
     }
 
     #[test]
