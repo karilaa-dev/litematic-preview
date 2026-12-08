@@ -3,14 +3,15 @@ mod disk;
 mod windows_cache;
 
 use anyhow::{anyhow, ensure, Result};
+pub use litematic_core::SceneStats;
 use litematic_core::{parse, Scene};
-pub use litematic_render::{Image, Quality, FRAME_FILL};
-use litematic_render::{Mesh, Renderer};
+pub use litematic_render::{Camera, Image, Quality, FRAME_FILL};
+use litematic_render::{Mesh, OrbitMesh, Renderer};
 use std::{
     collections::HashMap,
     env,
     hash::Hash,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex, OnceLock,
@@ -20,7 +21,7 @@ use std::{
 
 pub const MAX_SIDE: u32 = 2048;
 pub const MAX_INPUT: usize = litematic_core::MAX_COMPRESSED_BYTES;
-const RENDER_VERSION: &str = concat!("isometric-3/", env!("CARGO_PKG_VERSION"));
+const RENDER_VERSION: &str = concat!("isometric-4/", env!("CARGO_PKG_VERSION"));
 
 pub fn asset_path() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
@@ -179,7 +180,7 @@ fn image_key(source: &[u8; 32], revision: &str, quality: Quality, size: u32) -> 
 }
 
 struct Work {
-    renderer: Option<(String, Renderer)>,
+    renderer: Option<(String, Arc<Renderer>)>,
     scenes: Cache<[u8; 32], Scene>,
     meshes: Cache<([u8; 32], String, Quality), Mesh>,
 }
@@ -192,8 +193,59 @@ impl Default for Work {
         }
     }
 }
+impl Work {
+    fn renderer(&mut self, path: Option<&Path>, revision: &str) -> Result<Arc<Renderer>> {
+        if self.renderer.as_ref().map(|x| x.0.as_str()) != Some(revision) {
+            let renderer = Renderer::with_assets(path).or_else(|err| {
+                if path.is_some() {
+                    Renderer::new()
+                } else {
+                    Err(err)
+                }
+            })?;
+            self.renderer = Some((revision.to_owned(), Arc::new(renderer)));
+        }
+        Ok(self.renderer.as_ref().unwrap().1.clone())
+    }
+
+    fn scene(&mut self, bytes: &[u8], source: [u8; 32], cancel: &AtomicBool) -> Result<Arc<Scene>> {
+        if let Some(scene) = self.scenes.get(&source) {
+            return Ok(scene);
+        }
+        let scene = Arc::new(parse(bytes, cancel)?);
+        self.scenes.put(source, scene.clone(), scene.size_bytes());
+        Ok(scene)
+    }
+}
+
+/// The renderer owns the exact atlas used to build this selection's mesh.
+pub struct PreviewScene {
+    gate: Arc<Gate>,
+    renderer: Arc<Renderer>,
+    mesh: OrbitMesh,
+    stats: SceneStats,
+}
+
+impl PreviewScene {
+    pub fn stats(&self) -> SceneStats {
+        self.stats
+    }
+
+    pub fn frame(
+        &self,
+        camera: Camera,
+        size: [u32; 2],
+        quality: Quality,
+        cancel: &AtomicBool,
+    ) -> Result<Image> {
+        let _permit = self.gate.enter(true, cancel)?;
+        self.renderer
+            .render_view(&self.mesh, camera, size, quality, cancel)
+    }
+}
+
 pub struct Engine {
-    gate: Gate,
+    gate: Arc<Gate>,
     work: Mutex<Work>,
     images: Mutex<Cache<[u8; 32], Image>>,
     assets: Option<PathBuf>,
@@ -215,7 +267,7 @@ impl Default for Engine {
 impl Engine {
     pub fn new(assets: Option<PathBuf>, disk: Option<PathBuf>) -> Self {
         Self {
-            gate: Gate::default(),
+            gate: Arc::default(),
             work: Mutex::new(Work::default()),
             readonly_disk: None,
             images: Mutex::new(Cache::new(24 << 20)),
@@ -237,6 +289,44 @@ impl Engine {
     pub fn global() -> &'static Self {
         static ENGINE: OnceLock<Engine> = OnceLock::new();
         ENGINE.get_or_init(Self::default)
+    }
+
+    fn lock_work(&self) -> std::sync::MutexGuard<'_, Work> {
+        self.work.lock().unwrap_or_else(|err| {
+            // An adapter panic is contained at the COM boundary. Recreate the
+            // device and its dependent caches on the next request.
+            let mut work = err.into_inner();
+            *work = Work::default();
+            self.work.clear_poison();
+            work
+        })
+    }
+
+    fn asset_config(&self) -> (Option<&Path>, String) {
+        self.assets
+            .as_deref()
+            .and_then(|p| {
+                litematic_render::asset_revision(p)
+                    .ok()
+                    .map(|id| (Some(p), id))
+            })
+            .unwrap_or_else(|| (None, litematic_render::DEFAULT_ASSET_REVISION.to_owned()))
+    }
+
+    pub fn prepare_preview(&self, bytes: &[u8], cancel: &AtomicBool) -> Result<PreviewScene> {
+        ensure!(bytes.len() <= MAX_INPUT, "compressed input too large");
+        let _permit = self.gate.enter(true, cancel)?;
+        let mut work = self.lock_work();
+        let scene = work.scene(bytes, *blake3::hash(bytes).as_bytes(), cancel)?;
+        let (path, revision) = self.asset_config();
+        let renderer = work.renderer(path, &revision)?;
+        let mesh = renderer.orbit_mesh(&scene, cancel)?;
+        Ok(PreviewScene {
+            gate: self.gate.clone(),
+            renderer,
+            mesh,
+            stats: scene.stats(),
+        })
     }
 
     pub fn render(
@@ -269,14 +359,7 @@ impl Engine {
         ensure!(bytes.len() <= MAX_INPUT, "compressed input too large");
         check(cancel)?;
         let source = *blake3::hash(bytes).as_bytes();
-        let (mut path, mut revision) =
-            (None, String::from(litematic_render::DEFAULT_ASSET_REVISION));
-        if let Some(p) = &self.assets {
-            if let Ok(id) = litematic_render::asset_revision(p) {
-                path = Some(p.as_path());
-                revision = id;
-            }
-        }
+        let (path, revision) = self.asset_config();
         let key = image_key_bytes(&source, &revision, quality, size);
         let mut times = Timings::default();
         // Prevhost and the thumbnail surrogate may be different processes.
@@ -310,14 +393,7 @@ impl Engine {
         let _permit = self
             .gate
             .enter(quick || quality == Quality::Detailed, cancel)?;
-        let mut work = self.work.lock().unwrap_or_else(|err| {
-            // An adapter panic is contained at the COM boundary. Recreate the
-            // device and its dependent caches on the next request.
-            let mut work = err.into_inner();
-            *work = Work::default();
-            self.work.clear_poison();
-            work
-        });
+        let mut work = self.lock_work();
         if let Some(img) = self.images.lock().unwrap().get(&key) {
             times.hit = "memory image";
             times.lookup = start.elapsed();
@@ -337,32 +413,30 @@ impl Engine {
         }
         times.lookup = start.elapsed();
         let t = Instant::now();
-        let scene = match work.scenes.get(&source) {
-            Some(scene) => scene,
-            None => {
-                let scene = if quick {
-                    match litematic_core::parse_quick(bytes, cancel)? {
-                        litematic_core::Quick::Preview(p) => {
-                            times.parse = t.elapsed();
-                            times.hit = "embedded";
-                            times.total = start.elapsed();
-                            return Ok((
-                                Arc::new(Image {
-                                    width: p.width,
-                                    height: p.height,
-                                    rgba: p.rgba,
-                                }),
-                                times,
-                            ));
-                        }
-                        litematic_core::Quick::Scene(scene) => scene,
-                    }
-                } else {
-                    parse(bytes, cancel)?
-                };
-                let scene = Arc::new(scene);
-                work.scenes.put(source, scene.clone(), scene.size_bytes());
-                scene
+        let scene = if !quick {
+            work.scene(bytes, source, cancel)?
+        } else if let Some(scene) = work.scenes.get(&source) {
+            scene
+        } else {
+            match litematic_core::parse_quick(bytes, cancel)? {
+                litematic_core::Quick::Preview(p) => {
+                    times.parse = t.elapsed();
+                    times.hit = "embedded";
+                    times.total = start.elapsed();
+                    return Ok((
+                        Arc::new(Image {
+                            width: p.width,
+                            height: p.height,
+                            rgba: p.rgba,
+                        }),
+                        times,
+                    ));
+                }
+                litematic_core::Quick::Scene(scene) => {
+                    let scene = Arc::new(scene);
+                    work.scenes.put(source, scene.clone(), scene.size_bytes());
+                    scene
+                }
             }
         };
         times.parse = t.elapsed();
@@ -382,19 +456,7 @@ impl Engine {
             }
         }
         let t = Instant::now();
-        if work.renderer.as_ref().map(|x| &x.0) != Some(&revision) {
-            let renderer = Renderer::with_assets(path).or_else(|e| {
-                if path.is_none() {
-                    return Err(e);
-                }
-                Renderer::new()
-            })?;
-            // Capture the validated identity. A replaced or corrupt pack must never
-            // populate an image entry under a different pack's revision.
-            work.renderer = Some((revision.clone(), renderer));
-        }
-        let work = &mut *work;
-        let renderer = &work.renderer.as_ref().unwrap().1;
+        let renderer = work.renderer(path, &revision)?;
         let actual = renderer.asset_revision().to_owned();
         times.setup = t.elapsed();
         let t = Instant::now();

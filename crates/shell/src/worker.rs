@@ -1,5 +1,7 @@
 use super::*;
 use crate::bitmap::Frame;
+use litematic_engine::{Camera, PreviewScene, SceneStats};
+use std::sync::OnceLock;
 use windows::Win32::System::{LibraryLoader::*, Threading::*};
 
 const MAX_JOBS: usize = 2;
@@ -11,48 +13,42 @@ pub(crate) struct Mailbox {
     pub detailed: Option<Frame>,
     pub finished: bool,
 }
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct View {
+    pub camera: Camera,
+    pub size: [u32; 2],
+    pub quality: Quality,
+}
+
+// One scene and mailbox per selection. Only one callback for this request is
+// in flight. A cancelled worker cannot address a replacement pane or HWND.
 pub(crate) struct Request {
+    stream: AgileReference<IStream>,
+    scene: OnceLock<PreviewScene>,
     pub cancel: AtomicBool,
     pub mailbox: Mutex<Mailbox>,
 }
 
-// One bounded copy per selection, shared by resize generations. AgileReference
-// marshals the original STA stream and resolves the correct proxy on the reader.
-pub(crate) struct Input {
-    stream: AgileReference<IStream>,
-    data: std::sync::OnceLock<std::result::Result<Arc<[u8]>, HRESULT>>,
-    pub cancelled: AtomicBool,
-}
-impl Input {
+impl Request {
+    pub fn scene_ready(&self) -> bool {
+        self.scene.get().is_some()
+    }
+    pub fn stats(&self) -> Option<SceneStats> {
+        self.scene.get().map(PreviewScene::stats)
+    }
     pub fn new(stream: &IStream) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             stream: AgileReference::new(stream)?,
-            data: Default::default(),
-            cancelled: AtomicBool::new(false),
+            scene: OnceLock::new(),
+            cancel: AtomicBool::new(false),
+            mailbox: Mutex::default(),
         }))
     }
-    fn bytes(&self) -> Option<&[u8]> {
-        if self.cancelled.load(SeqCst) {
-            return None;
-        }
-        self.data
-            .get_or_init(|| {
-                self.stream
-                    .resolve()
-                    .and_then(|s| read_stream(&s, &self.cancelled))
-                    .map_err(|e| e.code())
-            })
-            .as_ref()
-            .ok()
-            .map(AsRef::as_ref)
-    }
 }
+
 struct Work {
     request: Arc<Request>,
-    input: Arc<Input>,
-    size: u32,
-    background: u32,
+    view: View,
     module: HMODULE,
     _lease: Lease,
 }
@@ -71,12 +67,7 @@ impl Drop for Work {
 // Owners retry on a window timer when both slots are busy. Queued stale work
 // never accumulates during rapid navigation. No HWND or COM interface crosses
 // the apartment boundary.
-pub(crate) fn submit(
-    request: Arc<Request>,
-    input: Arc<Input>,
-    size: u32,
-    background: u32,
-) -> Result<bool> {
+pub(crate) fn submit(request: Arc<Request>, view: View) -> Result<bool> {
     #[allow(deprecated)] // fetch_update also supports older stable toolchains.
     if ACTIVE
         .fetch_update(SeqCst, SeqCst, |n| (n < MAX_JOBS).then_some(n + 1))
@@ -96,9 +87,7 @@ pub(crate) fn submit(
         }
         let ctx = Box::into_raw(Box::new(Work {
             request,
-            input,
-            size,
-            background,
+            view,
             module,
             _lease: Lease::default(),
         }));
@@ -131,25 +120,36 @@ fn run(job: &Work) {
     if req.cancel.load(SeqCst) {
         return;
     }
-    let Some(bytes) = job.input.bytes() else {
-        return;
-    };
-    if req.cancel.load(SeqCst) {
-        return;
-    }
-    let engine = engine();
-    if let Ok(image) = engine.quick(bytes, job.size.min(256), &req.cancel) {
-        if !req.cancel.load(SeqCst) {
-            req.mailbox.lock().unwrap_or_else(|e| e.into_inner()).quick =
-                Frame::new(&image, job.background).ok();
+    if req.scene.get().is_none() {
+        let engine = engine();
+        let Ok(bytes) = req
+            .stream
+            .resolve()
+            .and_then(|s| read_stream(&s, &req.cancel))
+        else {
+            return;
+        };
+        let [w, h] = job.view.size;
+        if let Ok(image) = engine.quick(&bytes, w.max(h).min(256), &req.cancel) {
+            if !req.cancel.load(SeqCst) {
+                let frame = Frame::new(&image).ok();
+                req.mailbox.lock().unwrap_or_else(|e| e.into_inner()).quick = frame;
+            }
         }
+        let Ok(scene) = engine.prepare_preview(&bytes, &req.cancel) else {
+            return;
+        };
+        let _ = req.scene.set(scene);
     }
-    if req.cancel.load(SeqCst) {
-        return;
-    }
-    if let Ok(image) = engine.render(bytes, job.size, Quality::Detailed, &req.cancel) {
+    let view = job.view;
+    if let Ok(image) =
+        req.scene
+            .get()
+            .unwrap()
+            .frame(view.camera, view.size, view.quality, &req.cancel)
+    {
         if !req.cancel.load(SeqCst) {
-            let frame = Frame::new(&image, job.background).ok();
+            let frame = Frame::viewport(&image).ok();
             req.mailbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

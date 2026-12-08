@@ -101,6 +101,16 @@ struct PreparedFace {
     layer: u8,
 }
 
+impl PreparedFace {
+    fn vertex_color(&self, k: usize, has_above: bool) -> [u8; 4] {
+        if has_above && (self.low_y_mask & (1 << k)) != 0 {
+            self.shadow_color
+        } else {
+            self.lit_color
+        }
+    }
+}
+
 struct PreparedModel {
     faces: Vec<PreparedFace>,
     opaque_cube: bool,
@@ -108,11 +118,11 @@ struct PreparedModel {
     all_cull_pos: bool,
 }
 
-fn prepare_model(model: &Model, assets: &Assets) -> PreparedModel {
+fn prepare_model(model: &Model, assets: &Assets, mode: MeshMode) -> PreparedModel {
     let mut faces = Vec::with_capacity(model.faces.len().min(6));
     let mut all_cull_pos = true;
     for face in &model.faces {
-        if face.normal.dot(EYE) <= 0.0001 {
+        if mode != MeshMode::Orbit && face.normal.dot(EYE) <= 0.0001 {
             continue;
         }
         assets.ensure_tile(face.tile);
@@ -153,7 +163,7 @@ fn prepare_model(model: &Model, assets: &Assets) -> PreparedModel {
             all_cull_pos = false;
         }
         let alpha = assets.alpha_of(face.tile);
-        let layer = if face.color[3] < 255 || alpha == Alpha::Blend {
+        let layer = if face.force_translucent || face.color[3] < 255 || alpha == Alpha::Blend {
             LAYER_BLEND
         } else if alpha == Alpha::Cutout {
             LAYER_CUTOUT
@@ -186,6 +196,7 @@ fn resolve_palette(
     scene: &Scene,
     assets: &Assets,
     used_order: &[u32],
+    mode: MeshMode,
     cancel: &AtomicBool,
 ) -> Result<(Vec<Option<PreparedModel>>, Vec<bool>)> {
     let n = scene.palette.len();
@@ -209,7 +220,7 @@ fn resolve_palette(
         };
         model_quads += m.faces.len();
         opaque[idx] = m.opaque_cube;
-        models[idx] = Some(prepare_model(&m, assets));
+        models[idx] = Some(prepare_model(&m, assets, mode));
     }
     Ok((models, opaque))
 }
@@ -231,14 +242,29 @@ fn overlaps(a: &Region, b: &Region) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshMode {
+    Isometric(Quality),
+    Orbit,
+}
+
 pub(crate) fn build(
     scene: &Scene,
     assets: &Assets,
     quality: Quality,
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
+    build_mesh(scene, assets, MeshMode::Isometric(quality), cancel)
+}
+
+pub(crate) fn build_mesh(
+    scene: &Scene,
+    assets: &Assets,
+    mode: MeshMode,
+    cancel: &AtomicBool,
+) -> Result<Mesh> {
     check(cancel)?;
-    let budget = if quality == Quality::Fast {
+    let budget = if mode == MeshMode::Isometric(Quality::Fast) {
         45_000
     } else {
         150_000
@@ -247,9 +273,9 @@ pub(crate) fn build(
         return Ok(empty_mesh());
     }
     if scene.regions.len() == 1 {
-        return build_single_region(scene, &scene.regions[0], assets, quality, budget, cancel);
+        return build_single_region(scene, &scene.regions[0], assets, mode, budget, cancel);
     }
-    build_multi_region(scene, assets, quality, budget, cancel)
+    build_multi_region(scene, assets, mode, budget, cancel)
 }
 
 fn empty_mesh() -> Mesh {
@@ -348,7 +374,7 @@ fn build_single_region(
     scene: &Scene,
     r: &Region,
     assets: &Assets,
-    quality: Quality,
+    mode: MeshMode,
     budget: usize,
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
@@ -368,7 +394,7 @@ fn build_single_region(
     );
 
     if scan.occupied <= budget {
-        let (palette, opaque) = resolve_palette(scene, assets, &scan.used_order, cancel)?;
+        let (palette, opaque) = resolve_palette(scene, assets, &scan.used_order, mode, cancel)?;
         let sx = r.size[0] as usize;
         let plane = sx * r.size[2] as usize;
         let dims = [
@@ -390,7 +416,7 @@ fn build_single_region(
             },
             &palette,
             &opaque,
-            quality,
+            mode,
             cancel,
         )? {
             return Ok(mesh);
@@ -421,7 +447,7 @@ fn build_single_region(
             scene.palette.len(),
             cancel,
         )? {
-            let (palette, opaque) = resolve_palette(scene, assets, &used_order, cancel)?;
+            let (palette, opaque) = resolve_palette(scene, assets, &used_order, mode, cancel)?;
             if let Some(mesh) = mesh_dense_grid(
                 &DenseGridView {
                     grid: DenseGrid::from_blocks(&grid),
@@ -436,7 +462,7 @@ fn build_single_region(
                 },
                 &palette,
                 &opaque,
-                quality,
+                mode,
                 cancel,
             )? {
                 return Ok(mesh);
@@ -714,11 +740,7 @@ impl MeshBuilder {
             let z = (0.5 - (base_eye + face.dz_eye[k] * stride_f) * inv_depth_span)
                 .clamp(0.00001, 0.99999) as f32;
             depth += z;
-            let color = if has_above && (face.low_y_mask & (1 << k)) != 0 {
-                face.shadow_color
-            } else {
-                face.lit_color
-            };
+            let color = face.vertex_color(k, has_above);
             self.vertices.push(Vertex {
                 p: [sx, sy, z],
                 uv: face.uv[k],
@@ -752,11 +774,7 @@ impl MeshBuilder {
             self.screen_max = self.screen_max.max(screen);
             let z = (0.5 - local.dot(EYE_D) * inv_depth_span).clamp(0.00001, 0.99999) as f32;
             depth += z;
-            let color = if has_above && (face.low_y_mask & (1 << k)) != 0 {
-                face.shadow_color
-            } else {
-                face.lit_color
-            };
+            let color = face.vertex_color(k, has_above);
             self.vertices.push(Vertex {
                 p: [sx, sy, z],
                 uv: face.uv[k],
@@ -764,6 +782,30 @@ impl MeshBuilder {
             });
         }
         self.push_layer(face.layer, base, depth);
+        true
+    }
+
+    fn push_world_face(
+        &mut self,
+        face: &PreparedFace,
+        origin: DVec3,
+        scale: DVec3,
+        has_above: bool,
+    ) -> bool {
+        if self.vertices.len() / 4 >= MAX_QUADS {
+            return false;
+        }
+        let base = self.vertices.len() as u32;
+        for k in 0..4 {
+            self.vertices.push(Vertex {
+                p: (origin + face.points[k].as_dvec3() * scale)
+                    .as_vec3()
+                    .to_array(),
+                uv: face.uv[k],
+                color: face.vertex_color(k, has_above),
+            });
+        }
+        self.push_layer(face.layer, base, 0.);
         true
     }
 
@@ -776,8 +818,8 @@ impl MeshBuilder {
         }
     }
 
-    fn finish(mut self, cancel: &AtomicBool) -> Result<Mesh> {
-        if !self.vertices.is_empty() {
+    fn finish(mut self, mode: MeshMode, cancel: &AtomicBool) -> Result<Mesh> {
+        if mode != MeshMode::Orbit && !self.vertices.is_empty() {
             let mid = (self.screen_min + self.screen_max) * 0.5;
             let span = (self.screen_max - self.screen_min).max_element();
             let scale = 2. * crate::FRAME_FILL / span.max(f32::EPSILON);
@@ -800,7 +842,9 @@ impl MeshBuilder {
         let opaque_indices = self.solid_indices.len() as u32;
         if !self.glass.is_empty() {
             self.solid_indices.reserve(self.glass.len() * 6);
-            self.glass.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            if mode != MeshMode::Orbit {
+                self.glass.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            }
             for (_, b) in self.glass {
                 quad(&mut self.solid_indices, b);
             }
@@ -822,7 +866,7 @@ fn mesh_dense_grid(
     view: &DenseGridView<'_>,
     palette: &[Option<PreparedModel>],
     opaque_cube: &[bool],
-    quality: Quality,
+    mode: MeshMode,
     cancel: &AtomicBool,
 ) -> Result<Option<Mesh>> {
     let [x0, y0, z0] = view.offset;
@@ -831,12 +875,15 @@ fn mesh_dense_grid(
     let center = view.min.as_dvec3() + span * 0.5;
     let inv_depth_span = (span.dot(EYE_D) + 4.).recip();
     let stride_f = view.stride as f64;
-    let detailed = quality == Quality::Detailed;
+    let detailed = mode != MeshMode::Isometric(Quality::Fast);
 
     let du_stride = gx + gy;
     let dv_count = gz + gy;
-    let use_diag =
-        gy >= 2 && gx >= 2 && gz >= 2 && du_stride.saturating_mul(dv_count) <= MAX_DIAG_TABLE;
+    let use_diag = mode != MeshMode::Orbit
+        && gy >= 2
+        && gx >= 2
+        && gz >= 2
+        && du_stride.saturating_mul(dv_count) <= MAX_DIAG_TABLE;
     let mut diag_occ = if use_diag {
         vec![false; du_stride * dv_count]
     } else {
@@ -929,7 +976,14 @@ fn mesh_dense_grid(
                     if culled {
                         continue;
                     }
-                    let ok = if full_cell {
+                    let ok = if mode == MeshMode::Orbit {
+                        out.push_world_face(
+                            face,
+                            DVec3::new(bx, by, bz),
+                            I64Vec3::new(scale_x, scale_y, scale_z).as_dvec3(),
+                            has_above,
+                        )
+                    } else if full_cell {
                         out.push_face_full(
                             face,
                             [base_sx, base_sy, base_eye],
@@ -954,13 +1008,13 @@ fn mesh_dense_grid(
         }
     }
 
-    out.finish(cancel).map(Some)
+    out.finish(mode, cancel).map(Some)
 }
 
 fn build_multi_region(
     scene: &Scene,
     assets: &Assets,
-    quality: Quality,
+    mode: MeshMode,
     budget: usize,
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
@@ -1059,7 +1113,7 @@ fn build_multi_region(
                 scene,
                 &active_regions,
                 assets,
-                quality,
+                mode,
                 budget,
                 stride,
                 cell_min,
@@ -1074,7 +1128,7 @@ fn build_multi_region(
             scene,
             &active_regions,
             assets,
-            quality,
+            mode,
             budget,
             stride,
             min,
@@ -1092,7 +1146,7 @@ fn build_multi_dense(
     scene: &Scene,
     active_regions: &[(usize, Vec<bool>)],
     assets: &Assets,
-    quality: Quality,
+    mode: MeshMode,
     budget: usize,
     stride: i64,
     cell_min: I64Vec3,
@@ -1168,7 +1222,7 @@ fn build_multi_dense(
             record_state(u32::from(s), &mut seen, &mut used_order);
         }
     }
-    let (palette, opaque) = resolve_palette(scene, assets, &used_order, cancel)?;
+    let (palette, opaque) = resolve_palette(scene, assets, &used_order, mode, cancel)?;
     mesh_dense_grid(
         &DenseGridView {
             grid: DenseGrid::U16(&grid),
@@ -1183,7 +1237,7 @@ fn build_multi_dense(
         },
         &palette,
         &opaque,
-        quality,
+        mode,
         cancel,
     )
 }
@@ -1193,7 +1247,7 @@ fn build_multi_sparse(
     scene: &Scene,
     active_regions: &[(usize, Vec<bool>)],
     assets: &Assets,
-    quality: Quality,
+    mode: MeshMode,
     budget: usize,
     stride: i64,
     min: I64Vec3,
@@ -1245,12 +1299,12 @@ fn build_multi_sparse(
     for &(_, s) in &keys {
         record_state(s, &mut seen, &mut used_order);
     }
-    let (palette, opaque_cube) = resolve_palette(scene, assets, &used_order, cancel)?;
+    let (palette, opaque_cube) = resolve_palette(scene, assets, &used_order, mode, cancel)?;
 
     let span = (max - min).as_dvec3();
     let center = min.as_dvec3() + span * 0.5;
     let inv_depth_span = (span.dot(EYE_D) + 4.).recip();
-    let detailed = quality == Quality::Detailed;
+    let detailed = mode != MeshMode::Isometric(Quality::Fast);
     let mut out = MeshBuilder::with_capacity(keys.len().min(32_768));
 
     for (i, (cell, state)) in keys.into_iter().rev().enumerate() {
@@ -1274,16 +1328,21 @@ fn build_multi_sparse(
                     }
                 }
             }
-            if !out.push_face_scaled(face, base_local, scale, inv_depth_span, has_above) {
+            let emitted = if mode == MeshMode::Orbit {
+                out.push_world_face(face, base_local, scale, has_above)
+            } else {
+                out.push_face_scaled(face, base_local, scale, inv_depth_span, has_above)
+            };
+            if !emitted {
                 return Ok(None);
             }
         }
     }
 
-    out.finish(cancel).map(Some)
+    out.finish(mode, cancel).map(Some)
 }
 
 #[inline]
-fn quad(indices: &mut Vec<u32>, b: u32) {
+pub(crate) fn quad(indices: &mut Vec<u32>, b: u32) {
     indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
 }

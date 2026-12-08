@@ -1,5 +1,7 @@
 //! Isometric offscreen rendering shared by the CLI and Explorer handlers.
 mod assets;
+mod camera;
+pub use camera::{Camera, OrbitMesh};
 mod gpu;
 mod mesh;
 mod model;
@@ -88,9 +90,47 @@ impl Renderer {
         quality: Quality,
         cancel: &AtomicBool,
     ) -> Result<Image> {
-        ensure!((1..=2048).contains(&size), "render size must be 1..=2048");
+        self.draw(mesh, None, [size; 2], quality, cancel)
+    }
+
+    pub fn orbit_mesh(&self, scene: &Scene, cancel: &AtomicBool) -> Result<OrbitMesh> {
+        OrbitMesh::new(
+            mesh::build_mesh(scene, &self.assets, mesh::MeshMode::Orbit, cancel)?,
+            cancel,
+        )
+    }
+
+    pub fn render_view(
+        &self,
+        scene: &OrbitMesh,
+        camera: Camera,
+        size: [u32; 2],
+        quality: Quality,
+        cancel: &AtomicBool,
+    ) -> Result<Image> {
         check(cancel)?;
-        let scale = if quality == Quality::Detailed && size <= 1024 {
+        ensure!(
+            size.iter().all(|n| (1..=2048).contains(n)),
+            "invalid viewport"
+        );
+        let view = scene.project(camera, size);
+        self.draw(&scene.mesh, Some(&view), size, quality, cancel)
+    }
+
+    fn draw(
+        &self,
+        mesh: &Mesh,
+        view: Option<&camera::Projection>,
+        size: [u32; 2],
+        quality: Quality,
+        cancel: &AtomicBool,
+    ) -> Result<Image> {
+        ensure!(
+            size.iter().all(|n| (1..=2048).contains(n)),
+            "render dimensions must be 1..=2048"
+        );
+        check(cancel)?;
+        let scale = if quality == Quality::Detailed && size[0].max(size[1]) <= 1024 {
             2
         } else {
             1
@@ -101,7 +141,7 @@ impl Renderer {
             .filter(|_| !self.gpu_failed.load(Ordering::Relaxed));
         let pixels = hardware.and_then(|gpu| {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                gpu.draw_resolved(mesh, size, scale)
+                gpu.draw_resolved(mesh, view, size, scale)
             })) {
                 Ok(Ok(pixels)) => Some(pixels),
                 _ => {
@@ -114,13 +154,20 @@ impl Renderer {
             Some(pixels) => pixels,
             None => {
                 check(cancel)?;
+                let projected;
+                let mesh = if let Some(view) = view {
+                    projected = view.software_mesh(mesh, cancel)?;
+                    &projected
+                } else {
+                    mesh
+                };
                 raster::draw_resolved(mesh, &self.assets, &self.pool, size, scale, cancel)?
             }
         };
         check(cancel)?;
         Ok(Image {
-            width: size,
-            height: size,
+            width: size[0],
+            height: size[1],
             rgba,
         })
     }

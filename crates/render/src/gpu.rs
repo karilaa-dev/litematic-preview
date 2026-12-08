@@ -1,5 +1,6 @@
 use crate::{
     assets::{Assets, WIDTH},
+    camera::Projection,
     mesh::{Mesh, Vertex},
 };
 use anyhow::{Context, Result};
@@ -19,6 +20,7 @@ struct Scratch {
     resolve_tex: Option<w::Texture>,
     resolve_view: Option<w::TextureView>,
     resolve_bg: Option<w::BindGroup>,
+    resident_mesh: Option<u64>,
     vb: Option<w::Buffer>,
     vb_cap: usize,
     ib: Option<w::Buffer>,
@@ -38,6 +40,7 @@ pub(crate) struct Gpu {
     resolve_layout: OnceLock<w::BindGroupLayout>,
     resolve_2x: OnceLock<w::RenderPipeline>,
     group: w::BindGroup,
+    camera: w::Buffer,
     scratch: Mutex<Scratch>,
     pub name: String,
 }
@@ -126,6 +129,12 @@ impl Gpu {
         });
         let view = texture.create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
+        let camera = device.create_buffer(&w::BufferDescriptor {
+            label: Some("camera transform"),
+            size: 64,
+            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -145,6 +154,16 @@ impl Gpu {
                     ty: w::BindingType::Sampler(w::SamplerBindingType::Filtering),
                     count: None,
                 },
+                w::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: w::ShaderStages::VERTEX,
+                    ty: w::BindingType::Buffer {
+                        ty: w::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let group = device.create_bind_group(&w::BindGroupDescriptor {
@@ -158,6 +177,10 @@ impl Gpu {
                 w::BindGroupEntry {
                     binding: 1,
                     resource: w::BindingResource::Sampler(&sampler),
+                },
+                w::BindGroupEntry {
+                    binding: 2,
+                    resource: camera.as_entire_binding(),
                 },
             ],
         });
@@ -179,6 +202,7 @@ impl Gpu {
             resolve_layout: OnceLock::new(),
             resolve_2x: OnceLock::new(),
             group,
+            camera,
             scratch: Mutex::new(Scratch::default()),
             name,
         })
@@ -204,7 +228,10 @@ impl Gpu {
                     attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Unorm8x4],
                 }],
             },
-            primitive: Default::default(),
+            primitive: w::PrimitiveState {
+                cull_mode: Some(w::Face::Back),
+                ..Default::default()
+            },
             depth_stencil: Some(w::DepthStencilState {
                 format: w::TextureFormat::Depth24Plus,
                 depth_write_enabled: !blend,
@@ -312,19 +339,21 @@ impl Gpu {
     fn draw_inner(
         &self,
         mesh: &Mesh,
-        size: u32,
+        view: Option<&Projection>,
+        size: [u32; 2],
         scale: u32,
         resolve_on_gpu: bool,
     ) -> Result<Vec<u8>> {
-        let out_size = if resolve_on_gpu { size } else { size * scale };
+        let samples = size.map(|n| n * scale);
+        let [width, height] = if resolve_on_gpu { size } else { samples };
         if mesh.indices.is_empty() {
-            return Ok(vec![0; (out_size * out_size * 4) as usize]);
+            return Ok(vec![0; (width * height * 4) as usize]);
         }
-        let samples = size * scale;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
 
-        if samples > s.sample_cap {
-            let cap = round_cap(samples);
+        let max_samples = samples[0].max(samples[1]);
+        if max_samples > s.sample_cap {
+            let cap = round_cap(max_samples);
             let extent = w::Extent3d {
                 width: cap,
                 height: cap,
@@ -362,8 +391,9 @@ impl Gpu {
 
         let do_resolve = resolve_on_gpu && scale == 2;
         if do_resolve {
-            if size > s.resolve_cap {
-                let cap = round_cap(size);
+            let max_size = width.max(height);
+            if max_size > s.resolve_cap {
+                let cap = round_cap(max_size);
                 let resolve_tex = self.device.create_texture(&w::TextureDescriptor {
                     label: Some("offscreen resolve"),
                     size: w::Extent3d {
@@ -406,7 +436,6 @@ impl Gpu {
             }));
             s.vb_cap = cap;
         }
-        self.queue.write_buffer(s.vb.as_ref().unwrap(), 0, v_bytes);
 
         let i_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
         if i_bytes.len() > s.ib_cap {
@@ -419,11 +448,30 @@ impl Gpu {
             }));
             s.ib_cap = cap;
         }
-        self.queue.write_buffer(s.ib.as_ref().unwrap(), 0, i_bytes);
+        // Scale, orbit and resize reuse the uploaded world geometry. A thumbnail
+        // or a different pane can replace these shared scratch buffers.
+        let id = view.map(|p| p.mesh_id);
+        if id.is_none() || s.resident_mesh != id {
+            self.queue.write_buffer(s.vb.as_ref().unwrap(), 0, v_bytes);
+            self.queue.write_buffer(s.ib.as_ref().unwrap(), 0, i_bytes);
+            s.resident_mesh = id;
+        }
+        if let Some(p) = view.filter(|p| !p.glass_indices.is_empty()) {
+            self.queue.write_buffer(
+                s.ib.as_ref().unwrap(),
+                u64::from(mesh.opaque_indices) * 4,
+                bytemuck::cast_slice(&p.glass_indices),
+            );
+        }
+        let transform = view.map_or(glam::Mat4::IDENTITY, |p| p.transform);
+        self.queue.write_buffer(
+            &self.camera,
+            0,
+            bytemuck::cast_slice(&transform.to_cols_array()),
+        );
 
-        let copy_side = if do_resolve { size } else { samples };
-        let pitch = (copy_side * 4).div_ceil(256) * 256;
-        let read_bytes = u64::from(pitch) * u64::from(copy_side);
+        let pitch = (width * 4).div_ceil(256) * 256;
+        let read_bytes = u64::from(pitch) * u64::from(height);
         if read_bytes > s.read_cap {
             let cap = read_bytes.next_power_of_two().max(65536);
             s.read = Some(self.device.create_buffer(&w::BufferDescriptor {
@@ -458,8 +506,8 @@ impl Gpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_viewport(0.0, 0.0, samples as f32, samples as f32, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, samples, samples);
+            pass.set_viewport(0.0, 0.0, samples[0] as f32, samples[1] as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, samples[0], samples[1]);
             pass.set_vertex_buffer(0, s.vb.as_ref().unwrap().slice(..v_bytes.len() as u64));
             pass.set_index_buffer(
                 s.ib.as_ref().unwrap().slice(..i_bytes.len() as u64),
@@ -495,8 +543,8 @@ impl Gpu {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_viewport(0.0, 0.0, size as f32, size as f32, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, size, size);
+            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, width, height);
             pass.set_pipeline(self.resolve_2x_pipeline());
             pass.set_bind_group(0, s.resolve_bg.as_ref().unwrap(), &[]);
             pass.draw(0..3, 0..1);
@@ -508,8 +556,8 @@ impl Gpu {
             s.color.as_ref().unwrap()
         };
         let copy_extent = w::Extent3d {
-            width: copy_side,
-            height: copy_side,
+            width,
+            height,
             depth_or_array_layers: 1,
         };
         let read = s.read.as_ref().unwrap();
@@ -535,8 +583,8 @@ impl Gpu {
             .poll(w::Maintain::WaitForSubmissionIndex(submission));
         rx.recv()??;
         let mapped = slice.get_mapped_range();
-        let row_bytes = (copy_side * 4) as usize;
-        let mut out = Vec::with_capacity(row_bytes * copy_side as usize);
+        let row_bytes = (width * 4) as usize;
+        let mut out = Vec::with_capacity(row_bytes * height as usize);
         if pitch as usize == row_bytes {
             out.extend_from_slice(&mapped);
         } else {
@@ -551,11 +599,17 @@ impl Gpu {
 
     #[cfg(test)]
     pub fn draw(&self, mesh: &Mesh, size: u32) -> Result<Vec<u8>> {
-        self.draw_inner(mesh, size, 1, false)
+        self.draw_inner(mesh, None, [size; 2], 1, false)
     }
 
-    pub fn draw_resolved(&self, mesh: &Mesh, size: u32, scale: u32) -> Result<Vec<u8>> {
-        let mut rgba = self.draw_inner(mesh, size, scale, true)?;
+    pub fn draw_resolved(
+        &self,
+        mesh: &Mesh,
+        view: Option<&Projection>,
+        size: [u32; 2],
+        scale: u32,
+    ) -> Result<Vec<u8>> {
+        let mut rgba = self.draw_inner(mesh, view, size, scale, true)?;
         if scale == 1 && (mesh.opaque_indices as usize) < mesh.indices.len() {
             // Unpremultiply only translucent pixels in place; opaque and empty pixels are unchanged.
             for px in rgba.as_chunks_mut::<4>().0 {

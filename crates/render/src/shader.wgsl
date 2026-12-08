@@ -4,8 +4,10 @@ struct Out {
     @location(1) color: vec4f,
 }
 
+@group(0) @binding(2) var<uniform> camera: mat4x4f;
+
 @vertex fn vs(@location(0) p: vec3f, @location(1) uv: vec2f, @location(2) color: vec4f) -> Out {
-    return Out(vec4f(p, 1.0), uv, color);
+    return Out(camera * vec4f(p, 1.0), uv, color);
 }
 
 @group(0) @binding(0) var atlas: texture_2d<f32>;

@@ -167,7 +167,7 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
         ),
         (
             "models/special/child.json",
-            r#"{"parent":"demo:parent/base","textures":{"all":"demo:paint/blue"}}"#,
+            r#"{"parent":"demo:parent/base","textures":{"all":{"sprite":"demo:paint/blue","force_translucent":true}}}"#,
         ),
         (
             "models/parent/base.json",
@@ -204,6 +204,7 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
     let model = assets.model(&scene.palette[1]);
     assert_eq!(model.faces.len(), 1);
     assert_eq!(model.faces[0].cull, Some([1, 0, 0]));
+    assert!(model.faces[0].force_translucent);
     assert!(!model.opaque_cube);
     let r = cpu(assets);
     let cancel = AtomicBool::new(false);
@@ -365,4 +366,113 @@ fn default_asset_revision_matches_the_loaded_atlas() {
     assert_eq!(assets.revision, DEFAULT_ASSET_REVISION);
     #[cfg(litematic_embedded_assets)]
     assert!(assets.has_entries());
+}
+
+#[test]
+fn orbit_exposes_occluded_blocks_and_preserves_rectangular_viewport() {
+    let renderer = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    // Two blocks overlap along the thumbnail sight line. Look from exactly the
+    // opposite direction to see the formerly hidden block and its three back faces.
+    let mut scene = line(&["minecraft:blue_wool", "minecraft:red_wool"]);
+    let region = &mut scene.regions[0];
+    region.size = [2; 3];
+    region.blocks = Blocks::U8(vec![1, 0, 0, 0, 0, 0, 0, 2]);
+    let mesh = renderer.orbit_mesh(&scene, &cancel).unwrap();
+    assert_eq!(mesh.mesh.indices.len(), 12 * 6);
+    let size = [135, 91];
+    let render = |camera| {
+        renderer
+            .render_view(&mesh, camera, size, Quality::Detailed, &cancel)
+            .unwrap()
+    };
+    let home = render(Camera::default());
+    assert_eq!([home.width, home.height], size);
+    let center = |img: &Image| -> [u8; 4] {
+        img.rgba.as_chunks::<4>().0[(img.height / 2 * img.width + img.width / 2) as usize]
+    };
+    let red = center(&home);
+    assert!(red[0] > red[2] && red[3] == 255);
+    let mut camera = Camera::default();
+    camera.orbit(
+        std::f32::consts::PI / 0.008,
+        -2. * (1.0_f32 / 3.0_f32.sqrt()).asin() / 0.008,
+    );
+    let blue = center(&render(camera));
+    assert!(blue[2] > blue[0] && blue[3] == 255);
+    camera.pan(1., 1.);
+    assert!(render(camera).rgba.iter().all(|&b| b == 0));
+    let mut camera = Camera::default();
+    camera.zoom(-3.);
+    let coverage = |img: &Image| {
+        img.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] != 0)
+            .count()
+    };
+    assert!(coverage(&render(camera)) < coverage(&home) / 2);
+    assert_eq!(home.rgba, render(Camera::default()).rgba);
+}
+
+#[test]
+fn gpu_orbit_matches_software_after_camera_resize_and_mesh_changes() {
+    let assets = Assets::fallback();
+    let Ok(gpu) = pollster::block_on(gpu::Gpu::new(&assets)) else {
+        return;
+    };
+    let renderer = cpu(assets);
+    let cancel = AtomicBool::new(false);
+    let a = renderer
+        .orbit_mesh(
+            &line(&[
+                "minecraft:red_wool",
+                "minecraft:glass",
+                "minecraft:oak_stairs",
+            ]),
+            &cancel,
+        )
+        .unwrap();
+    let b = renderer
+        .orbit_mesh(&line(&["minecraft:blue_wool"]), &cancel)
+        .unwrap();
+    let mut camera = Camera::default();
+    for (scene, size, scale) in [
+        (&a, [123, 81], 1),
+        (&a, [79, 155], 2),
+        (&b, [85, 75], 2),
+        (&a, [143, 95], 1),
+    ] {
+        camera.orbit(97., -14.);
+        camera.pan(0.04, -0.02);
+        camera.zoom(0.5);
+        let view = scene.project(camera, size);
+        let actual = gpu
+            .draw_resolved(&scene.mesh, Some(&view), size, scale)
+            .unwrap();
+        let projected = view.software_mesh(&scene.mesh, &cancel).unwrap();
+        let expected = raster::draw_resolved(
+            &projected,
+            &renderer.assets,
+            &renderer.pool,
+            size,
+            scale,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(actual.len(), (size[0] * size[1] * 4) as usize);
+        let mismatches = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 4))
+            .count();
+        assert!(
+            mismatches < actual.len() / 400,
+            "{mismatches} mismatches on {}",
+            gpu.name
+        );
+    }
 }

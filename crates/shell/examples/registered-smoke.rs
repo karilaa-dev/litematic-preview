@@ -51,19 +51,24 @@ mod registered {
     pub fn run() -> Result<()> {
         let fixture = std::env::args_os()
             .nth(1)
-            .ok_or("usage: registered-smoke <fixture.litematic>")?;
+            .ok_or("usage: registered-smoke <fixture.litematic|.schem>")?;
         let path = std::path::absolute(fixture)?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| HSTRING::from(format!(".{e}")))
+            .ok_or("fixture must have a file extension")?;
         let wide = HSTRING::from(path.as_os_str());
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
             // COM pointers created by exercise() are released before teardown.
-            let result = exercise(&wide);
+            let result = exercise(&wide, &ext);
             CoUninitialize();
             result
         }
     }
 
-    unsafe fn exercise(path: &HSTRING) -> Result<()> {
+    unsafe fn exercise(path: &HSTRING, ext: &HSTRING) -> Result<()> {
         eprintln!("Requesting a thumbnail through IShellItemImageFactory");
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(path, None)?;
         let bmp = factory.GetImage(SIZE { cx: 192, cy: 192 }, SIIGBF_THUMBNAILONLY)?;
@@ -77,7 +82,7 @@ mod registered {
         AssocQueryStringW(
             ASSOCF_NONE,
             ASSOCSTR_SHELLEXTENSION,
-            w!(".litematic"),
+            ext,
             w!("{8895b1c6-b41f-4c1c-a562-0d564250836f}"),
             Some(PWSTR(class.as_mut_ptr())),
             &mut capacity,
@@ -283,10 +288,10 @@ mod registered {
                 return Err("could not read remote preview status".into());
             }
             match String::from_utf16_lossy(&title[..written]).as_str() {
-                "Detailed schematic preview" => return Ok(()),
+                "Interactive schematic preview" => return Ok(()),
                 "Preview unavailable" => return Err("surrogate failed to render preview".into()),
                 _ if Instant::now() >= deadline => {
-                    return Err("timed out waiting for detailed preview".into())
+                    return Err("timed out waiting for interactive preview".into())
                 }
                 _ => std::thread::sleep(Duration::from_millis(10)),
             }

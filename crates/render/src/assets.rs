@@ -904,7 +904,7 @@ mod import {
                         if let Some(map) = doc["textures"].as_object() {
                             for p in map
                                 .values()
-                                .filter_map(|x| x.as_str())
+                                .filter_map(|x| x.as_str().or_else(|| x["sprite"].as_str()))
                                 .filter(|s| s.len() <= 512 && !s.starts_with('#'))
                             {
                                 textures.insert(crate::model::namespace(p));

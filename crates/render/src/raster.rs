@@ -7,7 +7,7 @@ use crate::{
     check,
     mesh::{Mesh, Vertex},
 };
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Condvar, Mutex, OnceLock,
@@ -19,6 +19,8 @@ const LAYER_BLEND: u8 = 2;
 
 /// Output tile edge in final pixels (32 -> 64x64 sample tile at scale=2 = 32 KiB color+depth in L1).
 const TILE_OUT: usize = 32;
+// Zoomed-in overlapping faces can each cover every tile in the viewport.
+const MAX_TILE_REFERENCES: usize = 8 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Reusable scoped worker pool (lazily started, synchronously joined on Drop)
@@ -233,8 +235,8 @@ struct PrimSetup {
 
 struct BinCtx<'a> {
     vertices: &'a [Vertex],
-    half: f32,
-    samples: f32,
+    half: [f32; 2],
+    samples: [f32; 2],
     tex_w: f32,
     tex_h: f32,
     tile_s: usize,
@@ -398,14 +400,14 @@ fn try_build_quad(
     layer: u8,
 ) -> Option<(PrimSetup, Option<ColorGrad>)> {
     let [v0, v1, v2, v3] = verts;
-    let ax = (v0.p[0] + 1.0) * ctx.half;
-    let ay = (1.0 - v0.p[1]) * ctx.half;
-    let bx = (v1.p[0] + 1.0) * ctx.half;
-    let by = (1.0 - v1.p[1]) * ctx.half;
-    let cx = (v2.p[0] + 1.0) * ctx.half;
-    let cy = (1.0 - v2.p[1]) * ctx.half;
-    let dx = (v3.p[0] + 1.0) * ctx.half;
-    let dy = (1.0 - v3.p[1]) * ctx.half;
+    let ax = (v0.p[0] + 1.0) * ctx.half[0];
+    let ay = (1.0 - v0.p[1]) * ctx.half[1];
+    let bx = (v1.p[0] + 1.0) * ctx.half[0];
+    let by = (1.0 - v1.p[1]) * ctx.half[1];
+    let cx = (v2.p[0] + 1.0) * ctx.half[0];
+    let cy = (1.0 - v2.p[1]) * ctx.half[1];
+    let dx = (v3.p[0] + 1.0) * ctx.half[0];
+    let dy = (1.0 - v3.p[1]) * ctx.half[1];
 
     if (ax + cx - bx - dx).abs() > 1e-3 || (ay + cy - by - dy).abs() > 1e-3 {
         return None;
@@ -431,8 +433,8 @@ fn try_build_quad(
 
     let min_x = ax.min(bx).min(cx).min(dx).floor().max(0.0);
     let min_y = ay.min(by).min(cy).min(dy).floor().max(0.0);
-    let max_x = ax.max(bx).max(cx).max(dx).ceil().min(ctx.samples);
-    let max_y = ay.max(by).max(cy).max(dy).ceil().min(ctx.samples);
+    let max_x = ax.max(bx).max(cx).max(dx).ceil().min(ctx.samples[0]);
+    let max_y = ay.max(by).max(cy).max(dy).ceil().min(ctx.samples[1]);
     if min_x >= max_x || min_y >= max_y {
         return None;
     }
@@ -477,12 +479,12 @@ fn build_tri(
     layer: u8,
 ) -> Option<(PrimSetup, Option<ColorGrad>)> {
     let [v0, v1, v2] = verts;
-    let ax = (v0.p[0] + 1.0) * ctx.half;
-    let ay = (1.0 - v0.p[1]) * ctx.half;
-    let bx = (v1.p[0] + 1.0) * ctx.half;
-    let by = (1.0 - v1.p[1]) * ctx.half;
-    let cx = (v2.p[0] + 1.0) * ctx.half;
-    let cy = (1.0 - v2.p[1]) * ctx.half;
+    let ax = (v0.p[0] + 1.0) * ctx.half[0];
+    let ay = (1.0 - v0.p[1]) * ctx.half[1];
+    let bx = (v1.p[0] + 1.0) * ctx.half[0];
+    let by = (1.0 - v1.p[1]) * ctx.half[1];
+    let cx = (v2.p[0] + 1.0) * ctx.half[0];
+    let cy = (1.0 - v2.p[1]) * ctx.half[1];
 
     let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
     if area.abs() < 1e-7 {
@@ -491,8 +493,8 @@ fn build_tri(
 
     let min_x = ax.min(bx).min(cx).floor().max(0.0);
     let min_y = ay.min(by).min(cy).floor().max(0.0);
-    let max_x = ax.max(bx).max(cx).ceil().min(ctx.samples);
-    let max_y = ay.max(by).max(cy).ceil().min(ctx.samples);
+    let max_x = ax.max(bx).max(cx).ceil().min(ctx.samples[0]);
+    let max_y = ay.max(by).max(cy).ceil().min(ctx.samples[1]);
     if min_x >= max_x || min_y >= max_y {
         return None;
     }
@@ -1364,7 +1366,7 @@ fn setup_index_range(
 ) -> Result<()> {
     let tris = indices.as_chunks::<3>().0;
     let mut i = 0usize;
-    let mut emit = |mut setup: PrimSetup, grad: Option<ColorGrad>| {
+    let mut emit = |mut setup: PrimSetup, grad: Option<ColorGrad>| -> Result<()> {
         if let Some(g) = grad {
             setup.grad_idx = out.grads.len() as u32;
             out.grads.push(g);
@@ -1373,14 +1375,19 @@ fn setup_index_range(
         let tx1 = (setup.max_x as usize - 1) / ctx.tile_s;
         let ty0 = setup.min_y as usize / ctx.tile_s;
         let ty1 = (setup.max_y as usize - 1) / ctx.tile_s;
+        out.total_binned += (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+        ensure!(
+            out.total_binned <= MAX_TILE_REFERENCES,
+            "view exceeds raster budget"
+        );
         for ty in ty0..=ty1 {
             let row = ty * ctx.tiles_x;
             for tx in tx0..=tx1 {
                 out.tile_counts[row + tx] += 1;
-                out.total_binned += 1;
             }
         }
         out.prims.push(setup);
+        Ok(())
     };
 
     while i < tris.len() {
@@ -1402,7 +1409,7 @@ fn setup_index_range(
                     ctx,
                     layer,
                 ) {
-                    emit(setup, grad);
+                    emit(setup, grad)?;
                     i += 2;
                     continue;
                 }
@@ -1418,7 +1425,7 @@ fn setup_index_range(
             ctx,
             layer,
         ) {
-            emit(setup, grad);
+            emit(setup, grad)?;
         }
         i += 1;
     }
@@ -1429,28 +1436,29 @@ fn draw_tiled(
     mesh: &Mesh,
     assets: &Assets,
     pool_cell: Option<&OnceLock<WorkerPool>>,
-    size: u32,
+    size: [u32; 2],
     scale: u32,
     unpremultiply: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
-    let out_len = (size as usize) * (size as usize) * 4;
+    let [width, height] = size.map(|n| n as usize);
+    let out_len = width * height * 4;
     let mut out = vec![0u8; out_len];
     if mesh.indices.is_empty() {
         return Ok(out);
     }
 
-    let samples = size * scale;
+    let samples = size.map(|n| (n * scale) as f32);
     let tex_h = assets.atlas_height();
     let tex_h_m1 = tex_h - 1;
     let tile_s = TILE_OUT * scale as usize;
-    let tiles_x = (size as usize).div_ceil(TILE_OUT);
-    let tiles_y = (size as usize).div_ceil(TILE_OUT);
+    let tiles_x = width.div_ceil(TILE_OUT);
+    let tiles_y = height.div_ceil(TILE_OUT);
     let num_tiles = tiles_x * tiles_y;
     let ctx = BinCtx {
         vertices: &mesh.vertices,
-        half: samples as f32 * 0.5,
-        samples: samples as f32,
+        half: samples.map(|n| n * 0.5),
+        samples,
         tex_w: WIDTH as f32,
         tex_h: tex_h as f32,
         tile_s,
@@ -1465,7 +1473,7 @@ fn draw_tiled(
     let pool: Option<&WorkerPool> = pool_cell.and_then(|cell| {
         if let Some(existing) = cell.get() {
             Some(existing)
-        } else if samples >= 256 || total_tris >= 2048 {
+        } else if samples[0].max(samples[1]) >= 256. || total_tris >= 2048 {
             Some(cell.get_or_init(WorkerPool::new))
         } else {
             None
@@ -1499,7 +1507,7 @@ fn draw_tiled(
             let num_quads = slice.len() / 6;
             let chunk_quads = num_quads.div_ceil(workers);
             let active = num_quads.div_ceil(chunk_quads).min(workers);
-            let slots: Vec<Mutex<Option<SetupOut>>> =
+            let slots: Vec<Mutex<Option<Result<SetupOut>>>> =
                 (0..active).map(|_| Mutex::new(None)).collect();
             p.run(active, &|wid| {
                 let q0 = wid * chunk_quads;
@@ -1519,12 +1527,18 @@ fn draw_tiled(
                     tile_counts: vec![0u32; num_tiles],
                     total_binned: 0,
                 };
-                let _ = setup_index_range(&ctx, sub, layer, &mut local, cancel);
-                *slots[wid].lock().unwrap_or_else(|e| e.into_inner()) = Some(local);
+                let result =
+                    setup_index_range(&ctx, sub, layer, &mut local, cancel).map(|()| local);
+                *slots[wid].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             });
             check(cancel)?;
             for slot in slots {
-                if let Some(mut local) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                if let Some(result) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    let mut local = result?;
+                    ensure!(
+                        setup.total_binned + local.total_binned <= MAX_TILE_REFERENCES,
+                        "view exceeds raster budget"
+                    );
                     let grad_off = setup.grads.len() as u32;
                     if grad_off > 0 && !local.grads.is_empty() {
                         for pr in &mut local.prims {
@@ -1565,6 +1579,9 @@ fn draw_tiled(
     let mut tile_cursor = tile_offsets[..num_tiles].to_vec();
     let mut binned = vec![0u32; setup.total_binned];
     for (prim_idx, p) in setup.prims.iter().enumerate() {
+        if prim_idx % 1024 == 0 {
+            check(cancel)?;
+        }
         let tx0 = p.min_x as usize / tile_s;
         let tx1 = (p.max_x as usize - 1) / tile_s;
         let ty0 = p.min_y as usize / tile_s;
@@ -1585,9 +1602,8 @@ fn draw_tiled(
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
 
-    let size_u = size as usize;
     let scale_u = scale as usize;
-    let band_bytes = size_u * TILE_OUT * 4;
+    let band_bytes = width * TILE_OUT * 4;
 
     assets.with_pixels(false, |tex_pixels| {
         let process_band =
@@ -1596,7 +1612,7 @@ fn draw_tiled(
                     return;
                 }
                 let out_y0 = ty * TILE_OUT;
-                let out_h = (size_u - out_y0).min(TILE_OUT);
+                let out_h = (height - out_y0).min(TILE_OUT);
                 let sy0 = out_y0 * scale_u;
                 let sh = out_h * scale_u;
                 let row = ty * tiles_x;
@@ -1609,7 +1625,7 @@ fn draw_tiled(
                         continue;
                     }
                     let out_x0 = tx * TILE_OUT;
-                    let out_w = (size_u - out_x0).min(TILE_OUT);
+                    let out_w = (width - out_x0).min(TILE_OUT);
                     let sx0 = out_x0 * scale_u;
                     let sw = out_w * scale_u;
                     let pixels = sw * sh;
@@ -1645,7 +1661,7 @@ fn draw_tiled(
                         scale_u,
                         unpremultiply,
                         band,
-                        size_u,
+                        width,
                     );
                 }
             };
@@ -1705,7 +1721,7 @@ pub(crate) fn draw(
     size: u32,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
-    draw_tiled(mesh, assets, None, size, 1, false, cancel)
+    draw_tiled(mesh, assets, None, [size; 2], 1, false, cancel)
 }
 
 /// Draw and resolve (`scale = 1` or `2`) directly into straight-alpha `size x size` RGBA.
@@ -1713,7 +1729,7 @@ pub(crate) fn draw_resolved(
     mesh: &Mesh,
     assets: &Assets,
     pool: &OnceLock<WorkerPool>,
-    size: u32,
+    size: [u32; 2],
     scale: u32,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {

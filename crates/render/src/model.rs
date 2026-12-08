@@ -9,8 +9,19 @@ use std::sync::Arc;
 pub(crate) struct RawModel {
     pub parent: Option<String>,
     #[serde(default)]
-    pub textures: BTreeMap<String, String>,
+    pub textures: BTreeMap<String, TextureRef>,
     pub elements: Option<Vec<RawElement>>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum TextureRef {
+    Name(String),
+    Sprite {
+        sprite: String,
+        #[serde(default)]
+        force_translucent: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -25,8 +36,14 @@ pub(crate) struct RawElement {
 #[derive(Deserialize)]
 pub(crate) struct RawRotation {
     pub origin: [f64; 3],
-    pub axis: String,
-    pub angle: f64,
+    pub axis: Option<String>,
+    pub angle: Option<f32>,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub z: f32,
     #[serde(default)]
     pub rescale: bool,
 }
@@ -81,6 +98,8 @@ struct VariantItem {
     #[serde(default)]
     y: i64,
     #[serde(default)]
+    z: i64,
+    #[serde(default)]
     uvlock: bool,
 }
 
@@ -105,6 +124,7 @@ pub(crate) struct Face {
     pub cull: Option<[i32; 3]>,
     pub uv: [[f32; 2]; 4],
     pub tile: u16,
+    pub force_translucent: bool,
     pub color: [u8; 4],
 }
 
@@ -203,6 +223,7 @@ fn cube(lo: Vec3, hi: Vec3, color: [u8; 4], tile: u16, faces: &mut Vec<Face>) {
             cull: boundary.then_some(*d),
             uv: uv_rect(implicit_uv(lo * 16., hi * 16., i)),
             tile,
+            force_translucent: false,
             color,
         });
     }
@@ -312,13 +333,15 @@ impl Assets {
         let mut opaque_cube = false;
         let mut within_unit_cube = true;
         for item in instances.into_iter().take(64) {
-            if item.x % 90 != 0 || item.y % 90 != 0 {
+            if item.x % 90 != 0 || item.y % 90 != 0 || item.z % 90 != 0 {
                 return None;
             }
             let angle = |deg: i64| -(deg % 360) as f32 * std::f32::consts::PI / 180.;
-            let turn = Mat3::from_rotation_y(angle(item.y)) * Mat3::from_rotation_x(angle(item.x));
+            let turn = Mat3::from_rotation_z(angle(item.z))
+                * Mat3::from_rotation_y(angle(item.y))
+                * Mat3::from_rotation_x(angle(item.x));
             let mut id = namespace(&item.model);
-            let mut textures: BTreeMap<String, String> = BTreeMap::new();
+            let mut textures = BTreeMap::new();
             let mut elements_owner: Option<Arc<RawModel>> = None;
             let mut parents = BTreeSet::new();
             loop {
@@ -348,26 +371,32 @@ impl Assets {
                 let mut rescale = Vec3::ONE;
                 if let Some(r) = &el.rotation {
                     origin = check_vec3(r.origin)?;
-                    let a = (r.angle as f32).to_radians();
-                    if !a.is_finite() {
-                        return None;
-                    }
-                    rotation = match r.axis.as_str() {
-                        "x" => Mat3::from_rotation_x(a),
-                        "y" => Mat3::from_rotation_y(a),
-                        "z" => Mat3::from_rotation_z(a),
-                        _ => return None,
-                    };
-                    if r.rescale {
-                        let k = a.cos().abs().recip();
-                        if !k.is_finite() || k > 4. {
+                    if let Some(axis) = &r.axis {
+                        let a = r.angle?.to_radians();
+                        if !a.is_finite() {
                             return None;
                         }
-                        rescale = match r.axis.as_str() {
-                            "x" => Vec3::new(1., k, k),
-                            "y" => Vec3::new(k, 1., k),
-                            _ => Vec3::new(k, k, 1.),
+                        let axis = match axis.as_str() {
+                            "x" => Vec3::X,
+                            "y" => Vec3::Y,
+                            "z" => Vec3::Z,
+                            _ => return None,
                         };
+                        rotation = Mat3::from_axis_angle(axis, a);
+                        if r.rescale {
+                            let k = a.cos().abs().recip();
+                            if !k.is_finite() || k > 4. {
+                                return None;
+                            }
+                            rescale = axis + (Vec3::ONE - axis) * k;
+                        }
+                    } else {
+                        rotation = Mat3::from_rotation_z(r.z.to_radians())
+                            * Mat3::from_rotation_y(r.y.to_radians())
+                            * Mat3::from_rotation_x(r.x.to_radians());
+                        if !rotation.is_finite() {
+                            return None;
+                        }
                     }
                 }
                 let face_opts = [
@@ -388,9 +417,19 @@ impl Assets {
                         return None;
                     }
                     let mut tex = f.texture.as_str();
+                    let mut force_translucent = false;
                     for _ in 0..32 {
                         if let Some(key) = tex.strip_prefix('#') {
-                            tex = textures.get(key)?.as_str();
+                            tex = match textures.get(key)? {
+                                TextureRef::Name(name) => name,
+                                TextureRef::Sprite {
+                                    sprite,
+                                    force_translucent: flag,
+                                } => {
+                                    force_translucent |= flag;
+                                    sprite
+                                }
+                            };
                         } else {
                             break;
                         }
@@ -403,7 +442,9 @@ impl Assets {
                     } else {
                         [255; 4]
                     };
-                    all_opaque &= self.alpha_of(tile) == Alpha::Solid && color[3] == 255;
+                    all_opaque &= !force_translucent
+                        && self.alpha_of(tile) == Alpha::Solid
+                        && color[3] == 255;
                     let rect = if let Some(a) = f.uv {
                         let mut uv = [0.; 4];
                         for (dst, val) in uv.iter_mut().zip(a) {
@@ -448,6 +489,7 @@ impl Assets {
                         cull,
                         uv,
                         tile,
+                        force_translucent,
                         color,
                     });
                 }

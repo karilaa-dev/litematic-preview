@@ -19,6 +19,7 @@ mod smoke {
         Graphics::Gdi::*,
         System::{Com::*, LibraryLoader::*, Ole::*},
         UI::{
+            Input::KeyboardAndMouse::{GetCapture, VK_R},
             Shell::{PropertiesSystem::*, *},
             WindowsAndMessaging::*,
         },
@@ -224,7 +225,7 @@ mod smoke {
         assert_eq!(actual.bottom, rect.bottom - rect.top);
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut quick = None;
-        loop {
+        let initial = loop {
             // Handle a single timer dispatch before sampling so a cached detail
             // finishing immediately after Fast still exposes both painted states.
             pump_one();
@@ -232,20 +233,47 @@ mod smoke {
                 "Quick schematic preview" if quick.is_none() => {
                     quick = Some(painted(child, actual)?)
                 }
-                "Detailed schematic preview" => {
+                "Interactive schematic preview" => {
                     let detailed = painted(child, actual)?;
                     assert!(
                         quick.as_deref().expect("missing quick repaint") != detailed.as_slice(),
                         "detail and quick paints are identical"
                     );
-                    break;
+                    break detailed;
                 }
                 "Preview unavailable" => panic!("preview render failed"),
                 _ => {}
             }
             assert!(Instant::now() < deadline, "no detailed repaint within 90s");
             std::thread::sleep(Duration::from_millis(2));
-        }
+        };
+        // Exercise mouse capture, camera input routing and the actual GDI output.
+        let pos =
+            |x: i16, y: i16| LPARAM(((u32::from(y as u16) << 16) | u32::from(x as u16)) as isize);
+        let drag = |down, up, x, y| {
+            SendMessageW(child, down, None, Some(pos(80, 80)));
+            assert_eq!(GetCapture(), child);
+            SendMessageW(child, WM_MOUSEMOVE, None, Some(pos(x, y)));
+            SendMessageW(child, up, None, Some(pos(x, y)));
+            assert_ne!(GetCapture(), child);
+        };
+        drag(WM_LBUTTONDOWN, WM_LBUTTONUP, 213, 97);
+        wait_paint(child, actual, |p| p != initial)?;
+        preview.SetFocus()?;
+        msg.hwnd = child;
+        msg.wParam = WPARAM(VK_R.0.into());
+        assert_eq!(accelerator(preview.as_raw(), &msg), S_OK);
+        wait_paint(child, actual, |p| p == initial)?;
+        SendMessageW(child, WM_MOUSEWHEEL, Some(WPARAM(120 << 16)), None);
+        wait_paint(child, actual, |p| p != initial)?;
+        SendMessageW(child, WM_KEYDOWN, Some(msg.wParam), None);
+        wait_paint(child, actual, |p| p == initial)?;
+        drag(WM_RBUTTONDOWN, WM_RBUTTONUP, 110, 62);
+        wait_paint(child, actual, |p| p != initial)?;
+        SendMessageW(child, WM_LBUTTONDBLCLK, None, None);
+        wait_paint(child, actual, |p| p == initial)?;
+        // Tear down with another camera repaint in flight.
+        SendMessageW(child, WM_MOUSEWHEEL, Some(WPARAM(120 << 16)), None);
         DestroyWindow(host)?; // Simulate the host tearing down its subtree first.
         assert!(ole.GetWindow().is_err());
         preview.Unload()?;
@@ -266,7 +294,7 @@ mod smoke {
         // Give asynchronous backend teardown a chance to fault while this
         // surrogate-like host is still alive and the DLL has been unloaded.
         std::thread::sleep(Duration::from_millis(200));
-        println!("Quick and detailed paints, resize, rapid unload, host destruction and DLL unload passed");
+        println!("Orbit, pan, zoom, reset, resize, progressive paints and DLL unload passed");
         Ok(())
     }
     unsafe fn pump_one() {
@@ -274,6 +302,20 @@ mod smoke {
         if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+    unsafe fn wait_paint(hwnd: HWND, rect: RECT, condition: impl Fn(&[u8]) -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            pump_one();
+            if condition(&painted(hwnd, rect)?) {
+                return Ok(());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "camera input did not produce the expected paint"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     unsafe fn title(hwnd: HWND) -> String {

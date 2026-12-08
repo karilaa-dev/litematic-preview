@@ -1,10 +1,11 @@
 use super::*;
-use crate::bitmap::{info, Frame};
-use crate::worker::{self, Request};
+use crate::bitmap::{backdrop, draw_pill, format_stats, info, Frame, LABEL_COLOR};
+use crate::worker::{self, Request, View};
+use litematic_engine::Camera;
 use std::rc::Rc;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Ole::*;
-use windows::Win32::UI::{Input::KeyboardAndMouse, WindowsAndMessaging::*};
+use windows::Win32::UI::{Controls::*, Input::KeyboardAndMouse, WindowsAndMessaging::*};
 
 const TIMER: usize = 1;
 
@@ -42,8 +43,7 @@ impl Preview {
     fn close(&self) {
         let old = self.pane.take();
         if let Some(pane) = old {
-            pane.input.cancelled.store(true, SeqCst);
-            pane.cancel();
+            pane.request.cancel.store(true, SeqCst);
             let hwnd = pane.hwnd.get();
             if !hwnd.is_invalid() {
                 unsafe {
@@ -78,10 +78,7 @@ impl Preview {
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )?;
                 }
-                let size = w.max(h).clamp(1, 2048) as u32;
-                if size != pane.size.replace(size) {
-                    pane.restart()?;
-                }
+                pane.resize(w, h)?;
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -133,11 +130,7 @@ impl IPreviewHandler_Impl for Object<Preview, 4> {
         if self.parent.get().is_invalid() || self.hwnd().is_ok() {
             return Err(E_UNEXPECTED.into());
         }
-        let pane = Pane::open(
-            worker::Input::new(&stream)?,
-            self.parent.get(),
-            self.rect.get(),
-        )?;
+        let pane = Pane::open(Request::new(&stream)?, self.parent.get(), self.rect.get())?;
         self.pane.replace(Some(pane));
         Ok(())
     }
@@ -164,6 +157,19 @@ impl IPreviewHandler_Impl for Object<Preview, 4> {
     fn TranslateAccelerator(&self, msg: *const MSG) -> Result<()> {
         if msg.is_null() {
             return Err(E_POINTER.into());
+        }
+        let message = unsafe { &*msg };
+        if message.message == WM_KEYDOWN {
+            let pane = self.pane.borrow().clone();
+            if let Some(pane) = pane {
+                let hwnd = pane.hwnd.get();
+                if !hwnd.is_invalid()
+                    && unsafe { KeyboardAndMouse::GetFocus() } == hwnd
+                    && pane.key(message.wParam)
+                {
+                    return Ok(());
+                }
+            }
         }
         let frame = self.frame.borrow().clone();
         let hr = match frame {
@@ -212,20 +218,41 @@ impl IOleWindow_Impl for Object<Preview, 4> {
     }
 }
 
-// Each request Arc is a distinct selection/size generation. A worker can only
-// write to its own mailbox, even if the OS subsequently recycles the child HWND.
+#[derive(Clone, Copy)]
+enum Drag {
+    Orbit,
+    Pan,
+}
+
+/// Monotonic frame sequence (0 for empty/loading/error), client width/height, and optional HUD pill rect.
+type CanvasKey = (u64, i32, i32, Option<[i32; 4]>);
+
 struct Pane {
     hwnd: Cell<HWND>,
-    input: Arc<worker::Input>,
-    size: Cell<u32>,
-    generation: RefCell<Arc<Request>>,
-    submitted: Cell<bool>,
+    request: Arc<Request>,
+    tooltip: Cell<HWND>,
+    view: Cell<View>,
+    submitted: Cell<Option<View>>,
+    running: Cell<bool>,
+    timer: Cell<bool>,
+    drag: Cell<Option<(Drag, u32, i32, i32)>>,
     image: RefCell<Option<Rc<Frame>>>,
+    frame_id: Cell<u64>,
+    /// Composited client-area pixels, keyed by frame sequence and client size.
+    canvas: RefCell<Option<(CanvasKey, Vec<u8>)>>,
+    interactive: Cell<bool>,
     failed: Cell<bool>,
     _lease: Lease,
 }
+
+// Preserve aspect ratio when a high-DPI pane exceeds the raster target limit.
+fn viewport(w: i32, h: i32) -> [u32; 2] {
+    let scale = (2048. / f64::from(w.max(h).max(1))).min(1.);
+    [w, h].map(|n| (f64::from(n) * scale).round().max(1.) as u32)
+}
+
 impl Pane {
-    fn open(input: Arc<worker::Input>, parent: HWND, rect: RECT) -> Result<Rc<Self>> {
+    fn open(request: Arc<Request>, parent: HWND, rect: RECT) -> Result<Rc<Self>> {
         let (w, h) = extent(rect)?;
         unsafe {
             let hwnd = CreateWindowExW(
@@ -244,11 +271,21 @@ impl Pane {
             )?;
             let pane = Rc::new(Self {
                 hwnd: Cell::new(hwnd),
-                input,
-                size: Cell::new(w.max(h).clamp(1, 2048) as u32),
-                generation: RefCell::default(),
-                submitted: Cell::new(false),
+                request,
+                tooltip: Cell::default(),
+                view: Cell::new(View {
+                    camera: Camera::default(),
+                    size: viewport(w, h),
+                    quality: Quality::Detailed,
+                }),
+                submitted: Cell::new(None),
+                running: Cell::new(false),
+                timer: Cell::new(false),
+                drag: Cell::new(None),
                 image: RefCell::default(),
+                frame_id: Cell::new(0),
+                canvas: RefCell::default(),
+                interactive: Cell::new(false),
                 failed: Cell::new(false),
                 _lease: Lease::default(),
             });
@@ -258,122 +295,355 @@ impl Pane {
                 let _ = DestroyWindow(hwnd);
                 return Err(E_FAIL.into());
             }
-            if let Err(e) = pane.restart() {
+            if let Err(e) = pane.schedule() {
                 let _ = DestroyWindow(hwnd);
                 return Err(e);
             }
+            pane.tooltip.set(controls_tip(hwnd));
             let _ = ShowWindow(hwnd, SW_SHOWNA);
             Ok(pane)
         }
     }
-    fn cancel(&self) {
-        self.generation.borrow().cancel.store(true, SeqCst);
-    }
-    fn restart(&self) -> Result<()> {
-        self.cancel();
-        self.generation.replace(Arc::default());
-        self.submitted.set(false);
-        self.failed.set(false);
-        if unsafe { SetTimer(Some(self.hwnd.get()), TIMER, 20, None) } == 0 {
-            return Err(Error::from_hresult(E_FAIL));
+    fn resize(&self, w: i32, h: i32) -> Result<()> {
+        let mut view = self.view.get();
+        view.size = viewport(w, h);
+        if self.view.replace(view) != view {
+            self.schedule()?;
         }
-        self.tick();
         Ok(())
     }
+
+    fn schedule(&self) -> Result<()> {
+        if (self.failed.get() && !self.request.scene_ready()) || self.request.cancel.load(SeqCst) {
+            return Ok(());
+        }
+        self.failed.set(false);
+        if !self.timer.get() {
+            if unsafe { SetTimer(Some(self.hwnd.get()), TIMER, 16, None) } == 0 {
+                return Err(E_FAIL.into());
+            }
+            self.timer.set(true);
+        }
+        self.submit_pending()
+    }
+
+    fn submit_pending(&self) -> Result<()> {
+        let view = self.view.get();
+        if !self.running.get()
+            && self.submitted.get() != Some(view)
+            && worker::submit(self.request.clone(), view)?
+        {
+            self.submitted.set(Some(view));
+            self.running.set(true);
+        }
+        Ok(())
+    }
+
     fn tick(&self) {
         let hwnd = self.hwnd.get();
-        let req = self.generation.borrow().clone();
-        if req.cancel.load(SeqCst) {
+        if self.request.cancel.load(SeqCst) {
             return;
         }
-        if !self.submitted.get() {
-            match worker::submit(req.clone(), self.input.clone(), self.size.get(), unsafe {
-                GetSysColor(COLOR_WINDOW)
-            }) {
-                Ok(submitted) => self.submitted.set(submitted),
-                Err(_) => {
-                    self.failed.set(true);
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), TIMER);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                    return;
+        let Ok(mut mail) = self.request.mailbox.try_lock() else {
+            return;
+        };
+        let quick = mail.quick.is_some();
+        // Show a quick result for one paint even if scene preparation has finished.
+        let done = !quick && std::mem::take(&mut mail.finished);
+        let frame = if done {
+            mail.detailed.take()
+        } else {
+            mail.quick.take()
+        };
+        drop(mail);
+        if done {
+            self.running.set(false);
+            self.failed.set(
+                frame.is_none()
+                    && (self.submitted.get() == Some(self.view.get())
+                        || !self.request.scene_ready()),
+            );
+        }
+        if let Some(frame) = frame.filter(|_| {
+            quick
+                || self
+                    .submitted
+                    .get()
+                    .is_some_and(|v| v.size == self.view.get().size)
+        }) {
+            self.image.replace(Some(Rc::new(frame)));
+            self.frame_id.set(self.frame_id.get() + 1);
+            self.interactive.set(!quick);
+            unsafe {
+                let _ = SetWindowTextW(
+                    hwnd,
+                    if quick {
+                        w!("Quick schematic preview")
+                    } else {
+                        w!("Interactive schematic preview")
+                    },
+                );
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+        if self.request.cancel.load(SeqCst) {
+            return;
+        }
+        if !self.failed.get() && self.submit_pending().is_err() {
+            self.failed.set(true);
+        }
+        if self.failed.get()
+            || (!self.running.get() && self.submitted.get() == Some(self.view.get()))
+        {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER);
+                self.timer.set(false);
+                if self.failed.get() {
+                    let _ = SetWindowTextW(hwnd, w!("Preview unavailable"));
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
         }
-        if let Ok(mut mail) = req.mailbox.try_lock() {
-            let quick = mail.quick.is_some();
-            let frame = mail.quick.take().or_else(|| mail.detailed.take());
-            let done = mail.finished && mail.detailed.is_none();
-            drop(mail);
-            let changed = frame.is_some();
-            if let Some(frame) = frame {
-                self.image.replace(Some(Rc::new(frame)));
-            }
-            unsafe {
-                if done {
-                    let _ = KillTimer(Some(hwnd), TIMER);
-                    self.failed.set(self.image.borrow().is_none());
-                }
-                if changed {
-                    let _ = SetWindowTextW(
-                        hwnd,
-                        if quick {
-                            w!("Quick schematic preview")
-                        } else {
-                            w!("Detailed schematic preview")
-                        },
-                    );
-                } else if self.failed.get() {
-                    let _ = SetWindowTextW(hwnd, w!("Preview unavailable"));
-                }
-                if changed || done {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    let _ = UpdateWindow(hwnd);
-                }
-            }
-        };
     }
+
+    fn camera(&self, change: impl FnOnce(&mut Camera)) {
+        let mut view = self.view.get();
+        change(&mut view.camera);
+        view.quality = if self.drag.get().is_some() {
+            Quality::Fast
+        } else {
+            Quality::Detailed
+        };
+        if self.view.replace(view) != view {
+            let _ = self.schedule();
+        }
+    }
+
+    fn key(&self, key: WPARAM) -> bool {
+        use KeyboardAndMouse::*;
+        if [VK_CONTROL, VK_MENU]
+            .iter()
+            .any(|k| unsafe { GetKeyState(i32::from(k.0)) } < 0)
+        {
+            return false;
+        }
+        match VIRTUAL_KEY(key.0 as u16) {
+            VK_LEFT => self.camera(|c| c.orbit(-12., 0.)),
+            VK_RIGHT => self.camera(|c| c.orbit(12., 0.)),
+            VK_UP => self.camera(|c| c.orbit(0., -12.)),
+            VK_DOWN => self.camera(|c| c.orbit(0., 12.)),
+            VK_ADD | VK_OEM_PLUS => self.camera(|c| c.zoom(1.)),
+            VK_SUBTRACT | VK_OEM_MINUS => self.camera(|c| c.zoom(-1.)),
+            VK_R | VK_0 | VK_NUMPAD0 => self.camera(|c| *c = Camera::default()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn drag_to(&self, x: i32, y: i32) {
+        let Some((mode, release, prev_x, prev_y)) = self.drag.get() else {
+            return;
+        };
+        self.drag.set(Some((mode, release, x, y)));
+        let (dx, dy) = ((x - prev_x) as f32, (y - prev_y) as f32);
+        match mode {
+            Drag::Orbit => self.camera(|c| c.orbit(dx, dy)),
+            Drag::Pan => {
+                let mut r = RECT::default();
+                if unsafe { GetClientRect(self.hwnd.get(), &mut r) }.is_ok() {
+                    self.camera(|c| c.pan(dx / r.right.max(1) as f32, dy / r.bottom.max(1) as f32));
+                }
+            }
+        }
+    }
+
+    fn end_drag(&self) {
+        if self.drag.take().is_some() {
+            self.camera(|_| {});
+        }
+    }
+
     unsafe fn draw(&self, hwnd: HWND, dc: HDC) {
         let mut rect = RECT::default();
-        if GetClientRect(hwnd, &mut rect).is_ok() {
-            FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
-            let image = self.image.borrow().clone();
-            if let Some(i) = image {
-                let (w, h) = i.display_size(rect.right, rect.bottom);
-                StretchDIBits(
-                    dc,
-                    (rect.right - w) / 2,
-                    (rect.bottom - h) / 2,
-                    w,
-                    h,
-                    0,
-                    0,
-                    i.width,
-                    i.height,
-                    Some(i.pixels.as_ptr().cast()),
-                    &info(i.width, i.height),
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
-            } else {
-                let label = if self.failed.get() {
-                    "Preview unavailable"
-                } else {
-                    "Rendering preview…"
-                };
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
-                DrawTextW(
-                    dc,
-                    &mut label.encode_utf16().collect::<Vec<_>>(),
-                    &mut rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
+        if GetClientRect(hwnd, &mut rect).is_err() || rect.right <= 0 || rect.bottom <= 0 {
+            return;
+        }
+        let (cw, ch) = (rect.right, rect.bottom);
+        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY).max(96);
+        let scale = f64::from(dpi) / 96.0;
+        let image = self.image.borrow().clone().filter(|_| !self.failed.get());
+        let badge = image
+            .as_ref()
+            .and_then(|_| self.request.stats())
+            .map(format_stats);
+        let ui_font = CreateFontW(
+            -(14.0 * scale).round() as i32,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(DEFAULT_CHARSET.0),
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0),
+            w!("Segoe UI"),
+        );
+        let font_handle = if !ui_font.is_invalid() {
+            HGDIOBJ(ui_font.0)
+        } else {
+            GetStockObject(DEFAULT_GUI_FONT)
+        };
+        let old_font = SelectObject(dc, font_handle);
+        let pill = badge.as_deref().and_then(|text| {
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut ext = SIZE::default();
+            if !GetTextExtentPoint32W(dc, &wide, &mut ext).as_bool() {
+                return None;
             }
+            let margin = (14.0 * scale).round() as i32;
+            let pad_x = (12.0 * scale).round() as i32;
+            let pad_y = (7.0 * scale).round() as i32;
+            let pw = ext.cx + pad_x * 2;
+            let ph = ext.cy + pad_y * 2;
+            let px = margin;
+            let py = ch - margin - ph;
+            if px >= 0 && py >= 0 && px + pw <= cw && py + ph <= ch {
+                Some(([px, py, pw, ph], wide))
+            } else {
+                None
+            }
+        });
+        let pill_rect = pill.as_ref().map(|(r, _)| *r);
+        let key = (
+            if image.is_some() {
+                self.frame_id.get()
+            } else {
+                0
+            },
+            cw,
+            ch,
+            pill_rect,
+        );
+        let mut canvas = self.canvas.borrow_mut();
+        if canvas.as_ref().is_none_or(|(k, _)| *k != key) {
+            let placed = image.as_ref().map(|i| {
+                let (w, h) = if self.interactive.get() {
+                    let scale = (f64::from(cw) / f64::from(i.width))
+                        .min(f64::from(ch) / f64::from(i.height));
+                    (
+                        (f64::from(i.width) * scale).round().max(1.) as i32,
+                        (f64::from(i.height) * scale).round().max(1.) as i32,
+                    )
+                } else {
+                    i.display_size(cw, ch)
+                };
+                let (w, h) = (w.min(cw), h.min(ch));
+                (&**i, [(cw - w) / 2, (ch - h) / 2, w, h])
+            });
+            let mut buf = backdrop(cw, ch, placed);
+            if let Some(pr) = pill_rect {
+                draw_pill(&mut buf, cw, ch, pr, (7.0 * scale) as f32);
+            }
+            *canvas = Some((key, buf));
+        }
+        let pixels = &canvas.as_ref().unwrap().1;
+        StretchDIBits(
+            dc,
+            0,
+            0,
+            cw,
+            ch,
+            0,
+            0,
+            cw,
+            ch,
+            Some(pixels.as_ptr().cast()),
+            &info(cw, ch),
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(LABEL_COLOR));
+        if let Some(([px, py, pw, ph], mut wide)) = pill {
+            let mut pr = RECT {
+                left: px,
+                top: py,
+                right: px + pw,
+                bottom: py + ph,
+            };
+            DrawTextW(
+                dc,
+                &mut wide,
+                &mut pr,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        } else if image.is_none() {
+            let label = if self.failed.get() && self.request.scene_ready() {
+                "Unable to draw this view. Press R to reset."
+            } else if self.failed.get() {
+                "Preview unavailable"
+            } else {
+                "Rendering preview…"
+            };
+            DrawTextW(
+                dc,
+                &mut label.encode_utf16().collect::<Vec<_>>(),
+                &mut rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        if !old_font.is_invalid() {
+            SelectObject(dc, old_font);
+        }
+        if !ui_font.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(ui_font.0));
         }
     }
 }
+
+unsafe fn controls_tip(hwnd: HWND) -> HWND {
+    let Ok(tip) = CreateWindowExW(
+        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+        TOOLTIPS_CLASSW,
+        None,
+        WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP),
+        0,
+        0,
+        0,
+        0,
+        Some(hwnd),
+        None,
+        None,
+        None,
+    ) else {
+        return HWND::default();
+    };
+    let info = TTTOOLINFOW {
+        cbSize: size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_IDISHWND | TTF_SUBCLASS | TTF_TRANSPARENT,
+        hwnd,
+        uId: hwnd.0 as usize,
+        lpszText: PWSTR(
+            w!("Drag to orbit. Right-drag to pan. Scroll to zoom. Press R to reset.")
+                .as_ptr()
+                .cast_mut(),
+        ),
+        ..Default::default()
+    };
+    SendMessageW(
+        tip,
+        TTM_ADDTOOLW,
+        None,
+        Some(LPARAM(&info as *const _ as isize)),
+    );
+    tip
+}
+
 unsafe extern "system" fn proc(
     hwnd: HWND,
     msg: u32,
@@ -388,13 +658,69 @@ unsafe extern "system" fn proc(
     let pane = Rc::from_raw(raw);
     match msg {
         WM_NCDESTROY => {
-            pane.input.cancelled.store(true, SeqCst);
-            pane.cancel();
+            pane.request.cancel.store(true, SeqCst);
             pane.hwnd.set(HWND::default());
+            let tip = pane.tooltip.take();
+            if !tip.is_invalid() {
+                let _ = DestroyWindow(tip);
+            }
             let _ = RemoveWindowSubclass(hwnd, Some(proc), id);
             drop(Rc::from_raw(raw)); // reference transferred by SetWindowSubclass
             DefSubclassProc(hwnd, msg, w, l)
         }
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let tip = pane.tooltip.get();
+            if !tip.is_invalid() {
+                SendMessageW(tip, TTM_POP, None, None);
+            }
+            if pane.drag.get().is_none() {
+                let _ = KeyboardAndMouse::SetFocus(Some(hwnd));
+                KeyboardAndMouse::SetCapture(hwnd);
+                let (x, y) = mouse_point(l);
+                let (mode, release) = match msg {
+                    WM_LBUTTONDOWN => (Drag::Orbit, WM_LBUTTONUP),
+                    WM_RBUTTONDOWN => (Drag::Pan, WM_RBUTTONUP),
+                    _ => (Drag::Pan, WM_MBUTTONUP),
+                };
+                pane.drag.set(Some((mode, release, x, y)));
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE if pane.drag.get().is_some() => {
+            let (x, y) = mouse_point(l);
+            pane.drag_to(x, y);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP
+            if pane
+                .drag
+                .get()
+                .is_some_and(|(_, release, _, _)| release == msg) =>
+        {
+            let (x, y) = mouse_point(l);
+            pane.drag_to(x, y);
+            pane.end_drag();
+            if KeyboardAndMouse::GetCapture() == hwnd {
+                let _ = KeyboardAndMouse::ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            pane.end_drag();
+            DefSubclassProc(hwnd, msg, w, l)
+        }
+        WM_MOUSEWHEEL => {
+            let steps = (w.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
+            pane.camera(|c| c.zoom(steps));
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            pane.camera(|c| *c = Camera::default());
+            LRESULT(0)
+        }
+        WM_KEYDOWN if pane.key(w) => LRESULT(0),
+        WM_GETDLGCODE => LRESULT(DLGC_WANTARROWS as isize),
         WM_TIMER if w.0 == TIMER => {
             pane.tick();
             LRESULT(0)
@@ -413,4 +739,8 @@ unsafe extern "system" fn proc(
         }
         _ => DefSubclassProc(hwnd, msg, w, l),
     }
+}
+
+fn mouse_point(l: LPARAM) -> (i32, i32) {
+    (i32::from(l.0 as i16), i32::from((l.0 >> 16) as i16))
 }
