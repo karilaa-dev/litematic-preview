@@ -304,3 +304,15 @@ fn native_offscreen_readback_agrees_with_reference_rasterizer_when_available() {
         gpu.name
     );
 }
+
+#[test]
+fn default_asset_revision_matches_the_loaded_atlas() {
+    let assets = Assets::default_pack().unwrap();
+    assert_eq!(assets.revision, DEFAULT_ASSET_REVISION);
+    #[cfg(litematic_embedded_assets)]
+    assert!(
+        !assets.index.models.is_empty()
+            || !assets.index.tiles.is_empty()
+            || !assets.index.states.is_empty()
+    );
+}

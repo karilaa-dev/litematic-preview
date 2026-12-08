@@ -174,7 +174,11 @@ impl Assets {
                 k.is_empty()
                     || k.split(',').all(|term| {
                         term.split_once('=').is_some_and(|(prop, val)| {
-                            state.properties.get(prop).is_some_and(|v| v == val)
+                            match state.properties.get(prop) {
+                                Some(value) => value == val,
+                                // Older or minimal palettes can omit the default unsnowed state.
+                                None => prop == "snowy" && val == "false",
+                            }
                         })
                     })
             })?;

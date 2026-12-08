@@ -1,91 +1,91 @@
 input,repeat,quality,condition,cache,adapter,lookup_ms,parse_ms,setup_ms,mesh_ms,render_ms,total_ms
-"small","1","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.019,0.091,16.746,0.981,2.957,20.797
-"small","1","Fast","memory","memory image","",0.014,0.000,0.000,0.000,0.000,0.014
-"small","1","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.000,0.000,0.000,3.411,3.418
-"small","1","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.011,0.057,0.584,0.832,56.505,57.993
-"small","1","Detailed","memory","memory image","",0.016,0.000,0.000,0.000,0.000,0.016
-"small","1","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.001,0.001,0.001,61.393,61.401
-"small","2","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.018,0.063,0.531,0.651,2.342,3.609
-"small","2","Fast","memory","memory image","",0.017,0.000,0.000,0.000,0.000,0.017
-"small","2","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.000,0.001,0.000,2.692,2.698
-"small","2","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.016,0.056,0.662,0.780,57.162,58.678
-"small","2","Detailed","memory","memory image","",0.020,0.000,0.000,0.000,0.000,0.020
-"small","2","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.000,0.000,0.000,52.474,52.482
-"small","3","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.018,0.049,0.626,0.678,2.209,3.582
-"small","3","Fast","memory","memory image","",0.016,0.000,0.000,0.000,0.000,0.016
-"small","3","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.000,0.000,0.000,2.304,2.309
-"small","3","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.007,0.043,0.528,0.572,49.440,50.594
-"small","3","Detailed","memory","memory image","",0.016,0.000,0.000,0.000,0.000,0.016
-"small","3","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.000,0.000,0.000,60.023,60.030
-"small","4","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.017,0.054,0.603,0.700,2.784,4.160
-"small","4","Fast","memory","memory image","",0.018,0.000,0.000,0.000,0.000,0.018
-"small","4","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.000,0.000,0.001,2.738,2.744
-"small","4","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.010,0.054,0.624,0.821,52.572,54.085
-"small","4","Detailed","memory","memory image","",0.016,0.000,0.000,0.000,0.000,0.016
-"small","4","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.001,0.000,0.001,50.073,50.080
-"small","5","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.017,0.051,0.612,0.694,2.411,3.787
-"small","5","Fast","memory","memory image","",0.010,0.000,0.000,0.000,0.000,0.010
-"small","5","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.000,0.000,0.000,2.220,2.225
-"small","5","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.007,0.046,0.593,0.682,50.922,52.254
-"small","5","Detailed","memory","memory image","",0.019,0.000,0.000,0.000,0.000,0.019
-"small","5","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.000,0.001,0.001,55.850,55.859
-"medium","1","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.014,0.415,0.580,12.453,4.696,18.160
-"medium","1","Fast","memory","memory image","",0.016,0.000,0.000,0.000,0.000,0.016
-"medium","1","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.000,0.001,0.001,4.748,4.758
-"medium","1","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.022,0.401,0.623,12.464,70.989,84.502
-"medium","1","Detailed","memory","memory image","",0.022,0.000,0.000,0.000,0.000,0.022
-"medium","1","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.001,0.001,0.001,71.978,71.988
-"medium","2","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.020,0.438,0.592,9.889,4.794,15.737
-"medium","2","Fast","memory","memory image","",0.021,0.000,0.000,0.000,0.000,0.021
-"medium","2","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.001,0.001,0.000,4.543,4.551
-"medium","2","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.015,0.387,0.634,10.654,79.237,90.942
-"medium","2","Detailed","memory","memory image","",0.021,0.000,0.000,0.000,0.000,0.021
-"medium","2","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.001,0.000,0.001,89.150,89.159
-"medium","3","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.018,0.308,0.608,10.017,4.476,15.429
-"medium","3","Fast","memory","memory image","",0.027,0.000,0.000,0.000,0.000,0.027
-"medium","3","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.000,0.001,0.001,4.404,4.413
-"medium","3","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.018,0.312,0.624,11.286,72.000,84.243
-"medium","3","Detailed","memory","memory image","",0.019,0.000,0.000,0.000,0.000,0.019
-"medium","3","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.000,0.000,0.001,69.971,69.980
-"medium","4","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.019,0.388,0.584,9.746,4.450,15.189
-"medium","4","Fast","memory","memory image","",0.023,0.000,0.000,0.000,0.000,0.023
-"medium","4","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.006,0.000,0.001,0.001,4.444,4.453
-"medium","4","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.012,0.397,0.596,10.707,61.552,73.267
-"medium","4","Detailed","memory","memory image","",0.022,0.000,0.000,0.000,0.000,0.022
-"medium","4","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.000,0.001,0.001,71.938,71.947
-"medium","5","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.020,0.420,0.565,10.505,4.659,16.172
-"medium","5","Fast","memory","memory image","",0.040,0.000,0.000,0.000,0.000,0.040
-"medium","5","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.007,0.000,0.001,0.001,6.469,6.480
-"medium","5","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.024,0.660,0.851,14.294,71.832,87.664
-"medium","5","Detailed","memory","memory image","",0.021,0.000,0.000,0.000,0.000,0.021
-"medium","5","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.001,0.001,0.001,65.786,65.796
-"large","1","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.025,5.893,0.613,28.650,3.492,38.676
-"large","1","Fast","memory","memory image","",0.028,0.000,0.000,0.000,0.000,0.028
-"large","1","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.014,0.000,0.001,0.000,3.523,3.539
-"large","1","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.020,5.211,0.611,45.376,78.958,130.179
-"large","1","Detailed","memory","memory image","",0.027,0.000,0.000,0.000,0.000,0.027
-"large","1","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.011,0.000,0.000,0.001,70.558,70.573
-"large","2","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.032,5.466,0.652,28.477,3.380,38.008
-"large","2","Fast","memory","memory image","",0.031,0.000,0.000,0.000,0.000,0.031
-"large","2","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.014,0.000,0.001,0.001,3.331,3.347
-"large","2","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.017,4.771,0.688,47.686,78.434,131.599
-"large","2","Detailed","memory","memory image","",0.035,0.000,0.000,0.000,0.000,0.035
-"large","2","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.015,0.001,0.001,0.001,80.626,80.645
-"large","3","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.035,6.160,0.635,29.962,3.510,40.305
-"large","3","Fast","memory","memory image","",0.042,0.000,0.000,0.000,0.000,0.042
-"large","3","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.015,0.000,0.001,0.001,3.572,3.590
-"large","3","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.022,4.774,0.695,47.623,81.417,134.536
-"large","3","Detailed","memory","memory image","",0.035,0.000,0.000,0.000,0.000,0.035
-"large","3","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.015,0.001,0.001,0.000,81.167,81.187
-"large","4","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.034,5.965,0.613,29.923,3.493,40.031
-"large","4","Fast","memory","memory image","",0.034,0.000,0.000,0.000,0.000,0.034
-"large","4","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.015,0.000,0.000,0.001,3.543,3.561
-"large","4","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.021,4.760,0.644,43.709,81.173,130.311
-"large","4","Detailed","memory","memory image","",0.032,0.000,0.000,0.000,0.000,0.032
-"large","4","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.015,0.000,0.001,0.001,78.437,78.457
-"large","5","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.028,5.484,0.612,28.459,3.506,38.091
-"large","5","Fast","memory","memory image","",0.033,0.000,0.000,0.000,0.000,0.033
-"large","5","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.016,0.000,0.001,0.000,3.526,3.544
-"large","5","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.021,4.866,0.640,43.243,73.499,122.273
-"large","5","Detailed","memory","memory image","",0.032,0.000,0.000,0.000,0.000,0.032
-"large","5","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.012,0.001,0.001,0.000,69.956,69.972
+"small","1","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.020,0.093,23.681,1.049,2.955,27.800
+"small","1","Fast","memory","memory image","",0.021,0.000,0.000,0.000,0.000,0.021
+"small","1","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.000,0.000,0.000,2.803,2.810
+"small","1","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.010,0.061,6.211,1.009,51.499,58.795
+"small","1","Detailed","memory","memory image","",0.019,0.000,0.000,0.000,0.000,0.019
+"small","1","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.001,0.000,0.000,51.955,51.964
+"small","2","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.025,0.076,5.833,0.890,2.367,9.194
+"small","2","Fast","memory","memory image","",0.018,0.000,0.000,0.000,0.000,0.018
+"small","2","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.000,0.000,0.000,2.460,2.466
+"small","2","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.010,0.050,5.724,0.827,54.428,61.045
+"small","2","Detailed","memory","memory image","",0.021,0.000,0.000,0.000,0.000,0.021
+"small","2","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.006,0.000,0.000,0.001,49.399,49.411
+"small","3","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.020,0.052,5.863,0.925,2.788,9.652
+"small","3","Fast","memory","memory image","",0.019,0.000,0.000,0.000,0.000,0.019
+"small","3","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.001,0.000,0.000,2.777,2.783
+"small","3","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.011,0.058,6.380,0.932,55.551,62.937
+"small","3","Detailed","memory","memory image","",0.024,0.000,0.000,0.000,0.000,0.024
+"small","3","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.000,0.000,0.000,51.416,51.433
+"small","4","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.018,0.052,5.326,0.701,2.205,8.305
+"small","4","Fast","memory","memory image","",0.013,0.000,0.000,0.000,0.000,0.013
+"small","4","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.000,0.000,0.000,2.234,2.238
+"small","4","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.008,0.071,5.453,0.814,47.612,53.963
+"small","4","Detailed","memory","memory image","",0.018,0.000,0.000,0.000,0.000,0.018
+"small","4","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.001,0.000,0.001,49.753,49.762
+"small","5","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.019,0.057,5.755,0.774,2.416,9.024
+"small","5","Fast","memory","memory image","",0.011,0.000,0.000,0.000,0.000,0.011
+"small","5","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.003,0.000,0.000,0.000,2.603,2.608
+"small","5","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.008,0.058,6.435,0.935,53.242,60.682
+"small","5","Detailed","memory","memory image","",0.027,0.000,0.000,0.000,0.000,0.027
+"small","5","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.000,0.000,0.000,58.651,58.660
+"medium","1","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.016,0.434,6.330,10.596,4.169,21.549
+"medium","1","Fast","memory","memory image","",0.017,0.000,0.000,0.000,0.000,0.017
+"medium","1","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.000,0.000,0.000,4.030,4.038
+"medium","1","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.014,0.343,5.435,9.723,64.194,79.717
+"medium","1","Detailed","memory","memory image","",0.020,0.000,0.000,0.000,0.000,0.020
+"medium","1","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.006,0.000,0.000,0.000,70.519,70.530
+"medium","2","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.019,0.348,6.199,10.558,4.558,21.686
+"medium","2","Fast","memory","memory image","",0.019,0.000,0.000,0.000,0.000,0.019
+"medium","2","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.000,0.000,0.000,4.479,4.487
+"medium","2","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.013,0.404,6.080,9.922,64.798,81.219
+"medium","2","Detailed","memory","memory image","",0.017,0.000,0.000,0.000,0.000,0.017
+"medium","2","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.001,0.000,0.000,69.875,69.884
+"medium","3","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.022,0.328,6.187,11.905,4.889,23.336
+"medium","3","Fast","memory","memory image","",0.037,0.000,0.000,0.000,0.000,0.037
+"medium","3","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.006,0.001,0.000,0.000,4.798,4.808
+"medium","3","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.021,0.424,6.387,11.564,73.831,92.231
+"medium","3","Detailed","memory","memory image","",0.023,0.000,0.000,0.000,0.000,0.023
+"medium","3","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.006,0.001,0.000,0.000,77.223,77.234
+"medium","4","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.023,0.444,6.236,11.809,4.816,23.332
+"medium","4","Fast","memory","memory image","",0.024,0.000,0.000,0.000,0.000,0.024
+"medium","4","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.000,0.000,0.000,4.769,4.777
+"medium","4","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.015,0.405,6.240,11.489,70.134,88.286
+"medium","4","Detailed","memory","memory image","",0.024,0.000,0.000,0.000,0.000,0.024
+"medium","4","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.001,0.000,0.000,64.855,64.865
+"medium","5","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.022,0.420,6.123,10.390,4.556,21.513
+"medium","5","Fast","memory","memory image","",0.020,0.000,0.000,0.000,0.000,0.020
+"medium","5","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.005,0.000,0.000,0.000,4.088,4.095
+"medium","5","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.011,0.378,5.679,9.532,64.376,79.980
+"medium","5","Detailed","memory","memory image","",0.023,0.000,0.000,0.000,0.000,0.023
+"medium","5","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.004,0.000,0.000,0.000,68.073,68.082
+"large","1","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.028,4.041,5.493,25.226,3.187,37.978
+"large","1","Fast","memory","memory image","",0.023,0.000,0.000,0.000,0.000,0.023
+"large","1","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.011,0.001,0.000,0.000,3.063,3.077
+"large","1","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.019,4.228,5.516,45.661,82.578,138.007
+"large","1","Detailed","memory","memory image","",0.034,0.000,0.000,0.000,0.000,0.034
+"large","1","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.014,0.001,0.000,0.000,80.626,80.644
+"large","2","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.032,6.691,6.036,28.240,3.343,44.346
+"large","2","Fast","memory","memory image","",0.032,0.000,0.000,0.000,0.000,0.032
+"large","2","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.014,0.000,0.000,0.000,3.283,3.300
+"large","2","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.043,4.550,5.528,44.633,78.997,133.755
+"large","2","Detailed","memory","memory image","",0.033,0.000,0.000,0.000,0.000,0.033
+"large","2","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.014,0.001,0.000,0.000,73.626,73.645
+"large","3","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.037,5.955,5.485,26.676,3.224,41.380
+"large","3","Fast","memory","memory image","",0.030,0.000,0.000,0.000,0.000,0.030
+"large","3","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.013,0.000,0.000,0.000,3.146,3.160
+"large","3","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.020,4.479,5.598,47.563,80.953,138.618
+"large","3","Detailed","memory","memory image","",0.061,0.000,0.000,0.000,0.000,0.061
+"large","3","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.015,0.001,0.000,0.001,78.209,78.230
+"large","4","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.033,6.677,6.371,28.290,3.250,44.624
+"large","4","Fast","memory","memory image","",0.029,0.000,0.000,0.000,0.000,0.029
+"large","4","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.012,0.000,0.000,0.000,3.152,3.167
+"large","4","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.026,4.382,5.973,48.386,81.355,140.126
+"large","4","Detailed","memory","memory image","",0.034,0.000,0.000,0.000,0.000,0.034
+"large","4","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.015,0.001,0.000,0.000,79.245,79.264
+"large","5","Fast","cold","rendered","CPU rasterizer (no graphics adapter)",0.029,5.980,6.105,27.122,3.232,42.472
+"large","5","Fast","memory","memory image","",0.032,0.000,0.000,0.000,0.000,0.032
+"large","5","Fast","mesh","mesh","CPU rasterizer (no graphics adapter)",0.014,0.000,0.000,0.000,3.399,3.414
+"large","5","Detailed","cold","rendered","CPU rasterizer (no graphics adapter)",0.019,4.327,5.425,48.312,83.812,141.900
+"large","5","Detailed","memory","memory image","",0.031,0.000,0.000,0.000,0.000,0.031
+"large","5","Detailed","mesh","mesh","CPU rasterizer (no graphics adapter)",0.012,0.001,0.000,0.001,71.681,71.698

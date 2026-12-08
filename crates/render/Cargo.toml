@@ -17,3 +17,6 @@ sha2 = "0.10"
 tempfile = "3"
 wgpu = "24.0.5"
 zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+sha2 = "0.10"

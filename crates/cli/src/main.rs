@@ -39,7 +39,12 @@ enum Command {
         quality: Profile,
     },
     /// Prepare a locally owned Java client jar or resource-pack ZIP.
-    PrepareAssets { input: PathBuf },
+    PrepareAssets {
+        input: PathBuf,
+        /// Write a build input instead of selecting a per-user runtime override.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Time both profiles, export images, and print a CSV row for each measurement.
     Bench {
         #[arg(required = true)]
@@ -99,9 +104,8 @@ fn row(name: &str, repeat: u32, profile: Quality, label: &str, t: &Timings) {
 fn main() -> Result<()> {
     let cancel = AtomicBool::new(false);
     match Args::parse().command {
-        Command::PrepareAssets { input } => {
-            let path = asset_path();
-            fs::create_dir_all(path.parent().unwrap())?;
+        Command::PrepareAssets { input, output } => {
+            let path = output.unwrap_or_else(asset_path);
             litematic_render::prepare_assets(&input, &path)?;
             println!("{}", path.display());
         }

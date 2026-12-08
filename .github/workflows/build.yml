@@ -32,12 +32,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Prepare vanilla block assets for the Windows package
+        shell: pwsh
+        run: |
+          $jar = Join-Path $env:RUNNER_TEMP 'minecraft-1.21.1.jar'
+          $pack = Join-Path $env:RUNNER_TEMP 'minecraft-1.21.1.pack'
+          Invoke-WebRequest 'https://piston-data.mojang.com/v1/objects/30c73b1c5da787909b2f73340419fdf13b9def88/client.jar' -OutFile $jar
+          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '499f6897d1837516680f3114072d8106e11c9adcd933fe5cf051b551089b0c99') { throw 'Unexpected Minecraft 1.21.1 client digest' }
+          cargo run --locked --release -p litematic-preview -- prepare-assets $jar --output $pack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "LITEMATIC_ASSET_PACK=$pack" >> $env:GITHUB_ENV
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --release --locked --workspace
       - run: cargo build --release --locked --workspace
       - name: Check AMD64 DLL exports and native shell behavior
         shell: pwsh
         run: |
+          python -c "from pathlib import Path; import os; pack=Path(os.environ['LITEMATIC_ASSET_PACK']).read_bytes(); assert all(pack in Path('target/release', name).read_bytes() for name in ('litematic_shell.dll','litematic-preview.exe')), 'missing embedded assets'"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
           $pe = & $dumpbin.FullName /headers /exports target/release/litematic_shell.dll | Out-String

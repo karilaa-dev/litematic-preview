@@ -6,7 +6,7 @@ Windows x64 Explorer integration for Minecraft Java `.litematic` schematics. Lar
 | --- | --- |
 | <img src="docs/castle-fast.png" width="192" alt="Isometric castle thumbnail with four teal towers"> | <img src="docs/castle-detailed.png" width="320" alt="Larger antialiased render of the same castle"> |
 
-Both images came from the project's generated medium castle fixture using original fallback colors.
+Both images show the generated medium castle fixture rendered with the embedded Minecraft Java Edition 1.21.1 block assets.
 
 ## Install on Windows x64
 
@@ -28,21 +28,25 @@ Installation writes the current user's COM class registrations, thumbnail and pr
 
 The installer journals prior registry values before writing and rolls back on a failed registry update. Uninstall restores a value only while it still matches this installation, and removes empty keys it created. Run uninstall before moving the folder or installing a replacement. To roll back versions, uninstall the current build and install the earlier extracted package. Close Explorer preview windows before removing an old DLL. Assets and cached images may be removed separately.
 
-## Local Minecraft assets
+## Minecraft textures
 
-The fallback renderer works immediately. For Java block models and textures, prepare a locally owned client jar or resource-pack ZIP. For example, substitute the actual version of a jar installed by your Minecraft launcher.
+The packaged Explorer DLL and CLI each embed the vanilla Minecraft Java 1.21.1 block models, blockstates and texture atlas. Both rendering profiles work immediately, offline, without a Minecraft installation. To override the embedded pack, prepare a local client jar or resource-pack ZIP.
 
 ```powershell
 .\litematic-preview.exe prepare-assets "$env:APPDATA\.minecraft\versions\1.21.1\1.21.1.jar"
 ```
 
-Preparation writes a versioned, checksummed pack at `%LOCALAPPDATA%\LitematicPreview\assets.pack`. Imports are local and atomic. Preparing a different archive selects it. Remove the prepared file to return to fallback materials. A standalone resource pack can reference missing base-game assets, which use fallback rendering. The importer accepts one archive at a time. No Mojang assets are included.
+Preparation writes a versioned, checksummed pack at `%LOCALAPPDATA%\LitematicPreview\assets.pack`. Imports are local and atomic. Preparing a different archive selects it. Remove the override file to return to the embedded textures. A standalone resource pack can reference missing base-game assets, which use fallback rendering. The importer accepts one archive at a time. Minecraft textures and models are by Mojang Studios.
 
 ## Build and diagnose
 
-Use current stable Rust with the x64 MSVC toolchain and Visual Studio C++ Build Tools on Windows. From a source checkout:
+Use current stable Rust with the x64 MSVC toolchain and Visual Studio C++ Build Tools on Windows. To embed assets from an installed client jar in a source build, run these commands from the checkout. The private Windows packaging workflow downloads the pinned official 1.21.1 client, verifies its SHA-256 digest and performs the same two build stages. Plain source builds without an embedded pack use fallback materials.
 
 ```powershell
+$jar = "$env:APPDATA\.minecraft\versions\1.21.1\1.21.1.jar"
+$pack = Join-Path $PWD 'target\vanilla.pack'
+cargo run --release --locked -p litematic-preview -- prepare-assets $jar --output $pack
+$env:LITEMATIC_ASSET_PACK = $pack
 cargo build --locked --release --workspace
 .\scripts\install.ps1 -Dll .\target\release\litematic_shell.dll
 .\target\release\litematic-preview.exe render .\example.litematic .\example.png --size 640 --quality detailed

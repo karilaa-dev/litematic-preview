@@ -14,6 +14,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+/// Content identity for cache lookup before creating the device or loading models.
+pub const DEFAULT_ASSET_REVISION: &str = env!("LITEMATIC_DEFAULT_REVISION");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Quality {
     Fast,
@@ -39,7 +42,7 @@ impl Renderer {
     pub fn with_assets(path: Option<&Path>) -> Result<Self> {
         let assets = match path {
             Some(p) => Assets::read(p)?,
-            None => Assets::fallback(),
+            None => Assets::default_pack()?,
         };
         let gpu = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pollster::block_on(gpu::Gpu::new(&assets))

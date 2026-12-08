@@ -50,6 +50,18 @@ pub(crate) enum Alpha {
 }
 
 impl Assets {
+    pub fn default_pack() -> Result<Self> {
+        #[cfg(litematic_embedded_assets)]
+        {
+            Self::decode(include_bytes!(concat!(env!("OUT_DIR"), "/default.pack")))
+        }
+        #[cfg(not(litematic_embedded_assets))]
+        {
+            Ok(Self::fallback())
+        }
+    }
+
+    #[cfg(any(test, not(litematic_embedded_assets)))]
     pub fn fallback() -> Self {
         Self {
             models: model_cache(),
@@ -64,6 +76,10 @@ impl Assets {
         File::open(path)?
             .take((MAX_PACK + 1) as u64)
             .read_to_end(&mut bytes)?;
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(
             bytes.len() <= MAX_PACK && bytes.get(..8) == Some(MAGIC),
             "invalid prepared assets"
@@ -83,10 +99,10 @@ impl Assets {
             "invalid asset index"
         );
         let index: Index = serde_json::from_slice(&bytes[44..44 + len])?;
-        let pixels = bytes.split_off(44 + len);
+        let pixels = &bytes[44 + len..];
         ensure!(
             !pixels.is_empty()
-                && pixels.len() % (WIDTH * TILE * 4) == 0
+                && pixels.len().is_multiple_of(WIDTH * TILE * 4)
                 && pixels.len() <= MAX_TILES * TILE * TILE * 4,
             "invalid atlas size"
         );
@@ -107,7 +123,7 @@ impl Assets {
         Ok(Self {
             models: model_cache(),
             index,
-            pixels,
+            pixels: pixels.to_vec(),
             revision,
             alpha,
         })

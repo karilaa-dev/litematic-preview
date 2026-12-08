@@ -20,7 +20,7 @@ use std::{
 
 pub const MAX_SIDE: u32 = 2048;
 pub const MAX_INPUT: usize = litematic_core::MAX_COMPRESSED_BYTES;
-const RENDER_VERSION: &str = concat!("isometric-1/", env!("CARGO_PKG_VERSION"));
+const RENDER_VERSION: &str = concat!("isometric-2/", env!("CARGO_PKG_VERSION"));
 
 pub fn asset_path() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
@@ -226,7 +226,8 @@ impl Engine {
         ensure!(bytes.len() <= MAX_INPUT, "compressed input too large");
         check(cancel)?;
         let source = *blake3::hash(bytes).as_bytes();
-        let (mut path, mut revision) = (None, String::from("builtin-1"));
+        let (mut path, mut revision) =
+            (None, String::from(litematic_render::DEFAULT_ASSET_REVISION));
         if let Some(p) = &self.assets {
             if let Ok(id) = litematic_render::asset_revision(p) {
                 path = Some(p.as_path());
@@ -445,7 +446,7 @@ mod tests {
         let bytes = b"existing source revision";
         let key = image_key(
             blake3::hash(bytes).as_bytes(),
-            "builtin-1",
+            litematic_render::DEFAULT_ASSET_REVISION,
             Quality::Fast,
             96,
         );
