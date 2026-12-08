@@ -1,7 +1,7 @@
 use crate::{
     assets::{Alpha, Assets},
     check,
-    model::{base_color, Model},
+    model::Model,
     Quality,
 };
 use anyhow::{ensure, Result};
@@ -47,32 +47,9 @@ pub(crate) fn build(
     quality: Quality,
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
-    let budget = if quality == Quality::Fast {
-        45_000
-    } else {
-        150_000
-    };
-    let mut stride = 1i64;
-    let upper = |s: i64| {
-        scene
-            .regions
-            .iter()
-            .map(|r| {
-                r.size
-                    .iter()
-                    .zip(r.min)
-                    .map(|(&len, min)| {
-                        (i64::from(min) + i64::from(len) - 1).div_euclid(s)
-                            - i64::from(min).div_euclid(s)
-                            + 1
-                    })
-                    .product::<i64>()
-            })
-            .sum::<i64>()
-    };
-    while upper(stride) > budget {
-        stride *= 2
-    }
+    // Try full-resolution geometry first. Empty volume is cheap and must not
+    // destroy the silhouette or transparency of sparse builds.
+    let mut stride = 1;
     loop {
         if let Some(mesh) = build_stride(scene, assets, quality, stride, cancel)? {
             return Ok(mesh);
@@ -88,6 +65,11 @@ fn build_stride(
     cancel: &AtomicBool,
 ) -> Result<Option<Mesh>> {
     check(cancel)?;
+    let budget = if quality == Quality::Fast {
+        45_000
+    } else {
+        150_000
+    };
     let mut cells = HashMap::new();
     let mut overlap_budget = 64_000_000usize;
     let mut min = I64Vec3::splat(i64::MAX);
@@ -158,6 +140,9 @@ fn build_stride(
             if distance > sample.1 {
                 *sample = (state, distance)
             }
+            if cells.len() > budget {
+                return Ok(None);
+            }
         }
     }
     let mut mesh = Mesh {
@@ -185,19 +170,10 @@ fn build_stride(
                 .palette
                 .get(state.0 as usize)
                 .ok_or_else(|| anyhow::anyhow!("invalid global state"))?;
-            let m = if stride == 1 && model_quads < 100_000 {
+            let m = if model_quads < 100_000 {
                 assets.model(spec)
             } else {
-                let mut m = assets.unit_cube(spec);
-                if stride > 1 {
-                    for f in &mut m.faces {
-                        f.color = base_color(&spec.name);
-                        f.color[3] = 255;
-                        f.tile = 0
-                    }
-                    m.opaque_cube = true;
-                }
-                std::sync::Arc::new(m)
+                std::sync::Arc::new(assets.unit_cube(spec))
             };
             model_quads += m.faces.len();
             entry.insert(m);
@@ -214,8 +190,7 @@ fn build_stride(
             if face.normal.dot(EYE) <= 0.0001 {
                 continue;
             }
-            let occludes =
-                |id: &u32| -> bool { stride > 1 || palette.get(id).is_some_and(|m| m.opaque_cube) };
+            let occludes = |id: &u32| -> bool { palette.get(id).is_some_and(|m| m.opaque_cube) };
             if let Some(dir) = face.cull {
                 let neighbour = cell + I64Vec3::from_array(dir.map(i64::from));
                 if let Some((id, _)) = cells.get(&neighbour) {

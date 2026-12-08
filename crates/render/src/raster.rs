@@ -32,6 +32,11 @@ pub(crate) fn draw(
         if area.abs() < 1e-7 {
             continue;
         }
+        // Give exactly one triangle ownership of a shared boundary pixel.
+        let inclusive = [c - b, a - c, b - a].map(|edge| {
+            let edge = edge * area.signum();
+            edge.y < 0. || (edge.y == 0. && edge.x > 0.)
+        });
         let min = a.min(b).min(c).floor().max(Vec2::ZERO).as_uvec2();
         let max = a
             .max(b)
@@ -50,7 +55,10 @@ pub(crate) fn draw(
                     (c - p).perp_dot(a - p) / area,
                     (a - p).perp_dot(b - p) / area,
                 ];
-                if w.iter().any(|t| *t < 0.) {
+                if w.iter()
+                    .zip(inclusive)
+                    .any(|(&t, included)| t < 0. || (t == 0. && !included))
+                {
                     continue;
                 }
                 let interp = |value: [f32; 3]| w[0] * value[0] + w[1] * value[1] + w[2] * value[2];

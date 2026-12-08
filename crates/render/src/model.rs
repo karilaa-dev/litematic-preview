@@ -57,7 +57,7 @@ fn implicit_uv(lo: Vec3, hi: Vec3, dir: usize) -> [f32; 4] {
 fn uv_rect([x, y, a, b]: [f32; 4]) -> [[f32; 2]; 4] {
     [[x, y], [x, b], [a, b], [a, y]]
 }
-fn namespace(s: &str) -> String {
+pub(crate) fn namespace(s: &str) -> String {
     if s.contains(':') {
         s.to_owned()
     } else {
@@ -114,6 +114,56 @@ fn cube(lo: Vec3, hi: Vec3, color: [u8; 4], tile: u16, faces: &mut Vec<Face>) {
             color,
         });
     }
+}
+fn tint(state: &BlockState) -> [u8; 4] {
+    match state.name.as_str() {
+        "minecraft:redstone_wire" => {
+            let power = state
+                .properties
+                .get("power")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0)
+                .min(15);
+            let f = f32::from(power) / 15.;
+            [
+                if power == 0 {
+                    77
+                } else {
+                    ((f * 0.6 + 0.4) * 255.) as u8
+                },
+                ((f * f * 0.7 - 0.5).max(0.) * 255.) as u8,
+                0,
+                255,
+            ]
+        }
+        "minecraft:water" | "minecraft:bubble_column" | "minecraft:water_cauldron" => {
+            [75, 119, 206, 255]
+        }
+        "minecraft:spruce_leaves" => [97, 153, 97, 255],
+        "minecraft:birch_leaves" => [128, 167, 85, 255],
+        "minecraft:grass_block"
+        | "minecraft:short_grass"
+        | "minecraft:tall_grass"
+        | "minecraft:fern"
+        | "minecraft:large_fern"
+        | "minecraft:potted_fern"
+        | "minecraft:sugar_cane" => [130, 179, 91, 255],
+        "minecraft:vine" | "minecraft:lily_pad" => [111, 159, 72, 255],
+        n if n.starts_with("minecraft:") && n.ends_with("_leaves") => [113, 168, 76, 255],
+        _ => [255; 4],
+    }
+}
+fn locked_uv(face: usize, turn: Mat3, uv: [f32; 2]) -> [f32; 2] {
+    let basis = |i| {
+        let p = corners(Vec3::ZERO, Vec3::ONE, i);
+        (p[3] - p[0], p[1] - p[0])
+    };
+    let normal = (turn * v(DIRS[face].1)).round().as_ivec3().to_array();
+    let target = DIRS.iter().position(|(_, n)| *n == normal).unwrap_or(face);
+    let (s, t) = basis(face);
+    let (world_s, world_t) = basis(target);
+    let offset = turn * (s * (uv[0] - 8.) + t * (uv[1] - 8.));
+    [8. + offset.dot(world_s), 8. + offset.dot(world_t)]
 }
 impl Assets {
     fn resolve_resource(&self, state: &BlockState) -> Option<Model> {
@@ -182,6 +232,7 @@ impl Assets {
                 let hi = vector(&el["to"])?;
                 let mut origin = Vec3::ZERO;
                 let mut rotation = Mat3::IDENTITY;
+                let mut rescale = Vec3::ONE;
                 if let Some(r) = el.get("rotation") {
                     origin = vector(&r["origin"])?;
                     let a = (r["angle"].as_f64()? as f32).to_radians();
@@ -194,6 +245,17 @@ impl Assets {
                         "z" => Mat3::from_rotation_z(a),
                         _ => return None,
                     };
+                    if r["rescale"].as_bool() == Some(true) {
+                        let k = a.cos().abs().recip();
+                        if !k.is_finite() || k > 4. {
+                            return None;
+                        }
+                        rescale = match r["axis"].as_str()? {
+                            "x" => Vec3::new(1., k, k),
+                            "y" => Vec3::new(k, 1., k),
+                            _ => Vec3::new(k, k, 1.),
+                        };
+                    }
                 }
                 let mut all_opaque = true;
                 for (i, (d, n)) in DIRS.iter().enumerate() {
@@ -220,7 +282,7 @@ impl Assets {
                         .and_then(Value::as_i64)
                         .is_some_and(|x| x >= 0)
                     {
-                        [113, 168, 76, 255]
+                        tint(state)
                     } else {
                         [255; 4]
                     };
@@ -242,8 +304,11 @@ impl Assets {
                     };
                     let mut uv = uv_rect(rect);
                     uv.rotate_left(((f["rotation"].as_u64().unwrap_or(0) / 90) % 4) as usize);
+                    if item["uvlock"].as_bool() == Some(true) {
+                        uv = uv.map(|p| locked_uv(i, turn, p));
+                    }
                     let points = corners(lo, hi, i).map(|p| {
-                        (turn * (rotation * (p - origin) + origin - Vec3::splat(8.))
+                        (turn * ((rotation * (p - origin)) * rescale + origin - Vec3::splat(8.))
                             + Vec3::splat(8.))
                             / 16.
                     });

@@ -34,6 +34,7 @@ fn cpu(assets: Assets) -> Renderer {
         assets,
         gpu: None,
         adapter: "test CPU".into(),
+        gpu_failed: AtomicBool::new(false),
     }
 }
 #[test]
@@ -122,14 +123,14 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
     for (path, json) in [
         (
             "blockstates/demo.json",
-            r#"{"multipart":[{"when":{"OR":[{"active":"true"},{"charge":"1|2"}]},"apply":{"model":"demo:block/child","y":90}},{"when":{"active":"false"},"apply":{"model":"demo:block/missing"}}]}"#,
+            r#"{"multipart":[{"when":{"OR":[{"active":"true"},{"charge":"1|2"}]},"apply":{"model":"demo:special/child","y":90}},{"when":{"active":"false"},"apply":{"model":"demo:block/missing"}}]}"#,
         ),
         (
-            "models/block/child.json",
-            r#"{"parent":"demo:block/base","textures":{"all":"demo:block/blue"}}"#,
+            "models/special/child.json",
+            r#"{"parent":"demo:parent/base","textures":{"all":"demo:paint/blue"}}"#,
         ),
         (
-            "models/block/base.json",
+            "models/parent/base.json",
             r##"{"textures":{"layer":"#all"},"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"north":{"texture":"#layer","cullface":"north"}}}]}"##,
         ),
     ] {
@@ -141,7 +142,7 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
     let mut png = Cursor::new(Vec::new());
     pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
     z.start_file(
-        "assets/demo/textures/block/blue.png",
+        "assets/demo/textures/paint/blue.png",
         SimpleFileOptions::default(),
     )
     .unwrap();
@@ -169,6 +170,25 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
         .0
         .iter()
         .any(|p| p[3] == 127 && p[2] > 145 && p[0] < 32));
+    // Adding half a million empty cells must preserve individual stair faces,
+    // transparent glass, and this transferred texture in both profiles.
+    let mut compact = line(&["demo:demo", "minecraft:oak_stairs", "minecraft:glass"]);
+    compact.palette[1].properties = scene.palette[1].properties.clone();
+    let mut padded = line(&["demo:demo", "minecraft:oak_stairs", "minecraft:glass"]);
+    padded.palette = compact.palette.clone();
+    padded.regions[0].size = [100, 50, 100];
+    padded.regions[0].blocks = vec![0; 500_000];
+    padded.regions[0].blocks[251_037..251_040].copy_from_slice(&[1, 2, 3]);
+    for q in [Quality::Fast, Quality::Detailed] {
+        let expected = r.mesh(&compact, q, &cancel).unwrap();
+        let actual = r.mesh(&padded, q, &cancel).unwrap();
+        assert_eq!(actual.indices, expected.indices);
+        assert_eq!(actual.opaque_indices, expected.opaque_indices);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&actual.vertices),
+            bytemuck::cast_slice::<_, u8>(&expected.vertices)
+        );
+    }
     let mut data = fs::read(&destination).unwrap();
     *data.last_mut().unwrap() ^= 1;
     fs::write(&destination, data).unwrap();
@@ -190,4 +210,61 @@ fn fallback_distinguishes_building_materials_without_textures() {
     let log = assets.model(&state("minecraft:oak_log"));
     let stripped = assets.model(&state("minecraft:stripped_oak_log"));
     assert!(log.faces[0].color[0] < stripped.faces[0].color[0]);
+}
+
+#[test]
+fn both_triangles_of_a_translucent_quad_cover_each_pixel_once() {
+    let assets = Assets::fallback();
+    let vertices = [
+        [-1., -1., 0.5],
+        [-1., 1., 0.5],
+        [1., 1., 0.5],
+        [1., -1., 0.5],
+    ]
+    .map(|p| mesh::Vertex {
+        p,
+        uv: [0.; 2],
+        color: [255, 0, 0, 128],
+    })
+    .to_vec();
+    let mesh = Mesh {
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        opaque_indices: 0,
+    };
+    let pixels = raster::draw(&mesh, &assets, 16, &AtomicBool::new(false)).unwrap();
+    assert!(pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| *p == [128, 0, 0, 128]));
+}
+
+#[test]
+fn rotated_locked_top_face_uses_world_uvs_and_state_tints_are_specific() {
+    use serde_json::json;
+    let mut assets = Assets::fallback();
+    assets.index.models.insert("minecraft:block/wire".into(),json!({
+        "elements":[{"from":[0,0,0],"to":[16,2,16],"faces":{"up":{"texture":"minecraft:block/grey","tintindex":0}}}]
+    }).to_string());
+    assets.index.tiles.insert("minecraft:block/grey".into(), 1);
+    let doc =
+        json!({"variants":{"":{"model":"minecraft:block/wire","y":90,"uvlock":true}}}).to_string();
+    for name in ["minecraft:redstone_wire", "somepack:thing"] {
+        assets.index.states.insert(name.into(), doc.clone());
+    }
+    for power in [0, 15] {
+        let mut wire = state("minecraft:redstone_wire");
+        wire.properties.insert("power".into(), power.to_string());
+        let model = assets.model(&wire);
+        let face = &model.faces[0];
+        for (p, uv) in face.points.iter().zip(face.uv) {
+            assert!((p.x * 16. - uv[0]).abs() < 0.001 && (p.z * 16. - uv[1]).abs() < 0.001);
+        }
+        assert_eq!(face.color[0], if power == 0 { 77 } else { 255 });
+    }
+    assert_eq!(
+        assets.model(&state("somepack:thing")).faces[0].color,
+        [255; 4]
+    );
 }

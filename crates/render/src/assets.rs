@@ -5,7 +5,7 @@ use image::{imageops, ImageReader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Cursor, Read, Write},
     path::Path,
@@ -132,6 +132,51 @@ pub fn asset_revision(path: &Path) -> Result<String> {
     Ok(header[8..].iter().map(|x| format!("{x:02x}")).collect())
 }
 
+// Read by archive name only. Referenced names never become filesystem paths.
+fn resource(
+    zip: &mut ZipArchive<File>,
+    key: &str,
+    dir: &str,
+    suffix: &str,
+    total: &mut usize,
+) -> Result<Option<Vec<u8>>> {
+    let (ns, path) = key.split_once(':').context("invalid resource identifier")?;
+    let path = format!("assets/{ns}/{dir}/{path}.{suffix}");
+    let Some(i) = zip.index_for_name(&path) else {
+        return Ok(None);
+    };
+    let mut f = zip.by_index(i)?;
+    let limit = if suffix == "png" { 4 << 20 } else { 512 << 10 };
+    ensure!(f.size() <= limit, "resource {key} exceeds limit");
+    let mut buf = Vec::new();
+    (&mut f).take(limit + 1).read_to_end(&mut buf)?;
+    ensure!(buf.len() <= limit as usize, "resource {key} exceeds limit");
+    *total += buf.len();
+    ensure!(*total <= 128 << 20, "expanded assets exceed limit");
+    Ok(Some(buf))
+}
+
+fn collect_refs(doc: &serde_json::Value, field: &str, out: &mut BTreeSet<String>) {
+    match doc {
+        serde_json::Value::Object(obj) => {
+            for (k, v) in obj {
+                if k == field {
+                    if let Some(s) = v.as_str().filter(|s| s.len() <= 512 && !s.starts_with('#')) {
+                        out.insert(crate::model::namespace(s));
+                    }
+                } else {
+                    collect_refs(v, field, out)
+                }
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for v in a {
+                collect_refs(v, field, out)
+            }
+        }
+        _ => {}
+    }
+}
 /// Prepare a Minecraft Java client JAR or ZIP resource pack at its normal assets/ root.
 pub fn prepare_assets(source: &Path, destination: &Path) -> Result<()> {
     let file = File::open(source)?;
@@ -145,53 +190,68 @@ pub fn prepare_assets(source: &Path, destination: &Path) -> Result<()> {
     let mut pixels = vec![255; WIDTH * TILE * 4];
     let mut tile = 1;
     let mut total = 0;
-    for i in 0..zip.len() {
-        let mut f = zip.by_index(i)?;
-        let Some((ns, path)) = f
-            .name()
-            .strip_prefix("assets/")
-            .and_then(|p| p.split_once('/'))
-        else {
+    let mut states = BTreeSet::new();
+    let mut models = BTreeSet::new();
+    let mut textures = BTreeSet::new();
+    for name in zip.file_names() {
+        let Some((ns, path)) = name.strip_prefix("assets/").and_then(|p| p.split_once('/')) else {
             continue;
         };
-        let (kind, res) = if let Some(p) = path
+        ensure!(name.len() <= 1024, "oversized resource identifier");
+        if let Some(p) = path
             .strip_prefix("blockstates/")
-            .and_then(|x| x.strip_suffix(".json"))
+            .and_then(|s| s.strip_suffix(".json"))
         {
-            (0, p)
+            states.insert(format!("{ns}:{p}"));
         } else if let Some(p) = path
             .strip_prefix("models/")
-            .and_then(|x| x.strip_suffix(".json"))
-            .filter(|x| x.starts_with("block/"))
+            .and_then(|s| s.strip_suffix(".json"))
+            .filter(|s| s.starts_with("block/"))
         {
-            (1, p)
+            models.insert(format!("{ns}:{p}"));
         } else if let Some(p) = path
             .strip_prefix("textures/")
-            .and_then(|x| x.strip_suffix(".png"))
-            .filter(|x| x.starts_with("block/"))
+            .and_then(|s| s.strip_suffix(".png"))
+            .filter(|s| s.starts_with("block/"))
         {
-            (2, p)
-        } else {
+            textures.insert(format!("{ns}:{p}"));
+        }
+    }
+    for key in states {
+        if let Some(buf) = resource(&mut zip, &key, "blockstates", "json", &mut total)? {
+            let raw = String::from_utf8(buf)?;
+            if let Ok(doc) = serde_json::from_str(&raw) {
+                collect_refs(&doc, "model", &mut models)
+            }
+            index.states.insert(key, raw);
+        }
+    }
+    while let Some(key) = models.pop_first() {
+        if index.models.contains_key(&key) {
             continue;
-        };
-        let key = format!("{ns}:{res}");
-        ensure!(key.len() <= 512, "oversized resource identifier");
-        let mut buf = Vec::new();
-        let limit = if kind == 2 { 4 << 20 } else { 512 << 10 };
-        ensure!(f.size() <= limit, "resource {key} exceeds limit");
-        (&mut f).take(limit + 1).read_to_end(&mut buf)?;
-        ensure!(buf.len() <= limit as usize, "resource {key} exceeds limit");
-        total += buf.len();
-        ensure!(total <= 128 << 20, "expanded assets exceed limit");
-        if kind != 2 {
-            let s = String::from_utf8(buf)?;
-            let map = if kind == 0 {
-                &mut index.states
-            } else {
-                &mut index.models
-            };
-            map.insert(key, s);
-        } else {
+        }
+        if let Some(buf) = resource(&mut zip, &key, "models", "json", &mut total)? {
+            let raw = String::from_utf8(buf)?;
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(p) = doc["parent"].as_str().filter(|s| s.len() <= 512) {
+                    models.insert(crate::model::namespace(p));
+                }
+                if let Some(map) = doc["textures"].as_object() {
+                    for p in map
+                        .values()
+                        .filter_map(|x| x.as_str())
+                        .filter(|s| s.len() <= 512 && !s.starts_with('#'))
+                    {
+                        textures.insert(crate::model::namespace(p));
+                    }
+                }
+                collect_refs(&doc["elements"], "texture", &mut textures);
+            }
+            index.models.insert(key, raw);
+        }
+    }
+    for key in textures {
+        if let Some(buf) = resource(&mut zip, &key, "textures", "png", &mut total)? {
             ensure!(tile < MAX_TILES, "too many textures");
             let reader = || ImageReader::with_format(Cursor::new(&buf), image::ImageFormat::Png);
             let (w, h) = reader().into_dimensions()?;

@@ -30,6 +30,7 @@ pub struct Renderer {
     assets: Assets,
     gpu: Option<gpu::Gpu>,
     adapter: String,
+    gpu_failed: AtomicBool,
 }
 impl Renderer {
     pub fn new() -> Result<Self> {
@@ -40,7 +41,10 @@ impl Renderer {
             Some(p) => Assets::read(p)?,
             None => Assets::fallback(),
         };
-        let gpu = pollster::block_on(gpu::Gpu::new(&assets));
+        let gpu = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pollster::block_on(gpu::Gpu::new(&assets))
+        }))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("graphics backend initialization failed")));
         let adapter = gpu
             .as_ref()
             .map(|g| g.name.clone())
@@ -49,10 +53,15 @@ impl Renderer {
             assets,
             gpu: gpu.ok(),
             adapter,
+            gpu_failed: AtomicBool::new(false),
         })
     }
     pub fn adapter_name(&self) -> &str {
-        &self.adapter
+        if self.gpu_failed.load(Ordering::Relaxed) {
+            "CPU rasterizer (graphics readback failed)"
+        } else {
+            &self.adapter
+        }
     }
     pub fn asset_revision(&self) -> &str {
         &self.assets.revision
@@ -75,9 +84,26 @@ impl Renderer {
             1
         };
         let samples = size * scale;
-        let rgba = match &self.gpu {
-            Some(gpu) => gpu.draw(mesh, samples)?,
-            None => raster::draw(mesh, &self.assets, samples, cancel)?,
+        let hardware = self
+            .gpu
+            .as_ref()
+            .filter(|_| !self.gpu_failed.load(Ordering::Relaxed));
+        let pixels = hardware.and_then(|gpu| {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.draw(mesh, samples)))
+            {
+                Ok(Ok(pixels)) => Some(pixels),
+                _ => {
+                    self.gpu_failed.store(true, Ordering::Relaxed);
+                    None
+                }
+            }
+        });
+        let rgba = match pixels {
+            Some(pixels) => pixels,
+            None => {
+                check(cancel)?;
+                raster::draw(mesh, &self.assets, samples, cancel)?
+            }
         };
         check(cancel)?;
         // Both rasterizers blend in premultiplied space. Average before converting to straight alpha.
