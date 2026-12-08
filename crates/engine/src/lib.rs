@@ -4,7 +4,7 @@ mod windows_cache;
 
 use anyhow::{anyhow, ensure, Result};
 use litematic_core::{parse, Scene};
-pub use litematic_render::{Image, Quality};
+pub use litematic_render::{Image, Quality, FRAME_FILL};
 use litematic_render::{Mesh, Renderer};
 use lru::LruCache;
 use std::{
@@ -20,7 +20,7 @@ use std::{
 
 pub const MAX_SIDE: u32 = 2048;
 pub const MAX_INPUT: usize = litematic_core::MAX_COMPRESSED_BYTES;
-const RENDER_VERSION: &str = concat!("isometric-2/", env!("CARGO_PKG_VERSION"));
+const RENDER_VERSION: &str = concat!("isometric-3/", env!("CARGO_PKG_VERSION"));
 
 pub fn asset_path() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")

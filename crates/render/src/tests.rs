@@ -91,6 +91,42 @@ fn projection_stays_stable_with_large_world_offsets_and_quality() {
 }
 
 #[test]
+fn tapered_build_fills_and_centers_both_render_profiles() {
+    let mut scene = line(&["minecraft:stone"]);
+    // A broad foundation and a corner spire leave most upper corners empty.
+    let base = &mut scene.regions[0];
+    base.size = [19, 1, 19];
+    base.blocks = vec![1; 19 * 19];
+    scene.regions.push(Region {
+        name: "spire".into(),
+        min: [18, 1, 18],
+        size: [1, 31, 1],
+        blocks: vec![1; 31],
+    });
+    let renderer = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    for quality in [Quality::Fast, Quality::Detailed] {
+        let mesh = renderer.mesh(&scene, quality, &cancel).unwrap();
+        for side in [64, 256] {
+            let image = renderer.render(&mesh, side, quality, &cancel).unwrap();
+            let (mut left, mut top, mut right, mut bottom) = (side, side, 0, 0);
+            for (i, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+                if pixel[3] != 0 {
+                    let (x, y) = (i as u32 % side, i as u32 / side);
+                    left = left.min(x);
+                    right = right.max(x + 1);
+                    top = top.min(y);
+                    bottom = bottom.max(y + 1);
+                }
+            }
+            assert!(left > 0 && top > 0 && right < side && bottom < side);
+            assert!(left.abs_diff(side - right) <= 2 && top.abs_diff(side - bottom) <= 2);
+            assert!((right - left).max(bottom - top) >= side * 95 / 100);
+        }
+    }
+}
+
+#[test]
 fn far_regions_and_a_later_air_override_do_not_fill_the_world_between_them() {
     let mut s = line(&["minecraft:stone"]);
     s.regions.push(Region {

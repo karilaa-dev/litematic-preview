@@ -78,9 +78,12 @@ impl Preview {
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )?;
                 }
-                let size = w.min(h).clamp(1, 2048) as u32;
+                let size = w.max(h).clamp(1, 2048) as u32;
                 if size != pane.size.replace(size) {
                     pane.restart()?;
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
         }
@@ -242,7 +245,7 @@ impl Pane {
             let pane = Rc::new(Self {
                 hwnd: Cell::new(hwnd),
                 input,
-                size: Cell::new(w.min(h).clamp(1, 2048) as u32),
+                size: Cell::new(w.max(h).clamp(1, 2048) as u32),
                 generation: RefCell::default(),
                 submitted: Cell::new(false),
                 image: RefCell::default(),
@@ -337,12 +340,7 @@ impl Pane {
             FillRect(dc, &rect, GetSysColorBrush(COLOR_WINDOW));
             let image = self.image.borrow().clone();
             if let Some(i) = image {
-                let scale =
-                    (rect.right as f64 / i.width as f64).min(rect.bottom as f64 / i.height as f64);
-                let (w, h) = (
-                    (i.width as f64 * scale).round() as i32,
-                    (i.height as f64 * scale).round() as i32,
-                );
+                let (w, h) = i.display_size(rect.right, rect.bottom);
                 StretchDIBits(
                     dc,
                     (rect.right - w) / 2,

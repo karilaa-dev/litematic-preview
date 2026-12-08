@@ -16,6 +16,8 @@ use std::{
 
 /// Content identity for cache lookup before creating the device or loading models.
 pub const DEFAULT_ASSET_REVISION: &str = env!("LITEMATIC_DEFAULT_REVISION");
+/// Fit the longest projected dimension with a 1/64 inset on each limiting edge.
+pub const FRAME_FILL: f32 = 31. / 32.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Quality {

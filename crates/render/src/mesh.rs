@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, I64Vec3, Vec3};
+use glam::{DVec3, I64Vec3, Vec2, Vec3};
 use litematic_core::{Region, Scene};
 use std::{collections::HashMap, sync::atomic::AtomicBool};
 
@@ -155,8 +155,9 @@ fn build_stride(
     }
     let span = (max - min).as_dvec3();
     let center = min.as_dvec3() + span * 0.5;
-    let extent = span.dot(RIGHT.abs()).max(span.dot(UP.abs())).max(1.) * 0.5 / 0.91;
     let depth_span = span.dot(EYE.as_dvec3()) + 4.;
+    let mut screen_min = Vec2::splat(f32::INFINITY);
+    let mut screen_max = Vec2::splat(f32::NEG_INFINITY);
     let mut palette = HashMap::new();
     let mut model_quads = 0usize;
     let mut glass = Vec::new();
@@ -207,6 +208,9 @@ fn build_stride(
             let mut depth = 0.;
             for (idx, p) in face.points.iter().enumerate() {
                 let local = origin.as_dvec3() - center + p.as_dvec3() * scale;
+                let screen = Vec2::new(local.dot(RIGHT) as f32, local.dot(UP) as f32);
+                screen_min = screen_min.min(screen);
+                screen_max = screen_max.max(screen);
                 let z =
                     (0.5 - local.dot(EYE.as_dvec3()) / depth_span).clamp(0.00001, 0.99999) as f32;
                 depth += z;
@@ -223,11 +227,7 @@ fn build_stride(
                     *c = (f32::from(*c) * shade).round() as u8
                 }
                 mesh.vertices.push(Vertex {
-                    p: [
-                        (local.dot(RIGHT) / extent) as f32,
-                        (local.dot(UP) / extent) as f32,
-                        z,
-                    ],
+                    p: [screen.x, screen.y, z],
                     uv: assets.uv(face.tile, face.uv[idx]),
                     color,
                 });
@@ -236,6 +236,20 @@ fn build_stride(
                 glass.push((depth, base))
             } else {
                 quad(&mut mesh.indices, base)
+            }
+        }
+    }
+    // Fit the projected faces, including rotated or protruding model parts.
+    // A projected world-space box includes empty corners above roofs and spires.
+    if !mesh.vertices.is_empty() {
+        let mid = (screen_min + screen_max) * 0.5;
+        let span = (screen_max - screen_min).max_element();
+        let scale = 2. * crate::FRAME_FILL / span.max(f32::EPSILON);
+        for chunk in mesh.vertices.chunks_mut(4096) {
+            check(cancel)?;
+            for v in chunk {
+                v.p[0] = (v.p[0] - mid.x) * scale;
+                v.p[1] = (v.p[1] - mid.y) * scale;
             }
         }
     }

@@ -1,5 +1,5 @@
 use super::*;
-use litematic_engine::Image;
+use litematic_engine::{Image, FRAME_FILL};
 use windows::Win32::Graphics::Gdi::*;
 
 pub(crate) fn info(width: i32, height: i32) -> BITMAPINFO {
@@ -73,20 +73,74 @@ pub(crate) struct Frame {
 impl Frame {
     pub fn new(image: &Image, colorref: u32) -> Result<Self> {
         let (width, height) = dimensions(image)?;
+        let stride = width as usize * 4;
+        let (mut left, mut right, mut top, mut bottom) = (width as usize, 0, height as usize, 0);
+        for (y, row) in image.rgba.chunks_exact(stride).enumerate() {
+            let row = row.as_chunks::<4>().0;
+            if let Some(x) = row.iter().position(|p| p[3] != 0) {
+                left = left.min(x);
+                right = right.max(row.iter().rposition(|p| p[3] != 0).unwrap() + 1);
+                top = top.min(y);
+                bottom = y + 1;
+            }
+        }
+        // Keep an empty schematic paintable as a single background pixel.
+        if bottom == 0 {
+            (left, right, top, bottom) = (0, 1, 0, 1);
+        }
         let [r, g, b, _] = colorref.to_le_bytes();
-        let mut pixels = vec![0; image.rgba.len()];
-        convert(&image.rgba, &mut pixels, [b, g, r]);
+        let row_bytes = (right - left) * 4;
+        let mut pixels = vec![0; (bottom - top) * row_bytes];
+        for (src, dst) in image.rgba[top * stride..bottom * stride]
+            .chunks_exact(stride)
+            .zip(pixels.chunks_exact_mut(row_bytes))
+        {
+            convert(&src[left * 4..right * 4], dst, [b, g, r]);
+        }
         Ok(Self {
-            width,
-            height,
+            width: (right - left) as i32,
+            height: (bottom - top) as i32,
             pixels,
         })
+    }
+
+    pub fn display_size(&self, w: i32, h: i32) -> (i32, i32) {
+        let scale = (f64::from(w) / f64::from(self.width))
+            .min(f64::from(h) / f64::from(self.height))
+            * f64::from(FRAME_FILL);
+        let fit = |n| (f64::from(n) * scale).round() as i32;
+        (
+            fit(self.width).max(1).min(w),
+            fit(self.height).max(1).min(h),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_fits_visible_pixels_in_portrait_and_landscape() {
+        let mut image = Image {
+            width: 40,
+            height: 40,
+            rgba: vec![0; 40 * 40 * 4],
+        };
+        let empty = Frame::new(&image, 0x00806040).unwrap();
+        assert_eq!((empty.width, empty.height), (1, 1));
+        assert_eq!(empty.pixels, [128, 96, 64, 0]);
+        for (x, y) in [(7, 2), (11, 31)] {
+            image.rgba[(y * 40 + x) * 4 + 3] = 1;
+        }
+        let portrait = Frame::new(&image, 0).unwrap();
+        assert_eq!((portrait.width, portrait.height), (5, 30));
+        assert_eq!(portrait.pixels[3], 1);
+        assert_eq!(portrait.pixels.last(), Some(&1));
+        assert_eq!(portrait.display_size(128, 320), (52, 310));
+        assert_eq!(portrait.display_size(320, 128), (21, 124));
+        assert_eq!(portrait.display_size(0, 0), (0, 0));
+    }
 
     #[test]
     fn dib_rows_are_top_down_and_alpha_is_premultiplied() {
