@@ -1,7 +1,83 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # Litematic Preview
 
-A planned Windows x64 Explorer extension for Minecraft Java schematics. Large folder icons will show isometric thumbnails of the build. Selecting a file in the Preview pane will display a quick image while a higher-quality render runs in the background. Both handlers must work with files that lack an embedded screenshot.
+Windows x64 Explorer integration for Minecraft Java `.litematic` schematics. Large and Extra large folder icons show a static isometric rendering of the build. The Preview pane displays a quick image, then repaints with a detailed rendering of the selected file. Both paths work without an embedded screenshot or a Minecraft installation.
 
-This bootstrap contains the [implementation and acceptance specification](SPEC.md). Build and installation instructions will accompany the first working shell handlers. Minecraft resources are supplied locally by the user.
+| 256 px Explorer thumbnail | Detailed preview |
+| --- | --- |
+| <img src="docs/castle-fast.png" width="192" alt="Isometric castle thumbnail with four teal towers"> | <img src="docs/castle-detailed.png" width="320" alt="Larger antialiased render of the same castle"> |
+
+Both images came from the project's generated medium castle fixture using original fallback colors.
+
+## Install on Windows x64
+
+1. Download **litematic-preview-windows-x64** from a successful **Build and verify** Actions run for this branch. Extract the entire ZIP to a permanent folder that your account can read, such as `%LOCALAPPDATA%\Programs\LitematicPreview`. The DLL stays in this folder.
+2. Open a normal 64-bit PowerShell window in the extracted folder and run the command below.
+3. In Explorer, select **View → Large icons** or **Extra large icons**. Enable **Preview pane** with **Alt+P** and select a local schematic. Explorer's “Always show icons, never thumbnails” setting must be off for generated folder icons.
+
+```powershell
+.\scripts\install.ps1
+```
+
+Installation writes the current user's COM class registrations, thumbnail and preview associations, and PreviewHandlers entry. It leaves the file-open association intact. The extension uses the normal shell hosts and their integrity policies. There is no service, background daemon, or network dependency while browsing.
+
+### Uninstall or roll back
+
+```powershell
+.\scripts\uninstall.ps1
+```
+
+The installer journals prior registry values before writing and rolls back on a failed registry update. Uninstall restores a value only while it still matches this installation, and removes empty keys it created. Run uninstall before moving the folder or installing a replacement. To roll back versions, uninstall the current build and install the earlier extracted package. Close Explorer preview windows before removing an old DLL. Assets and cached images may be removed separately.
+
+## Local Minecraft assets
+
+The fallback renderer works immediately. For Java block models and textures, prepare a locally owned client jar or resource-pack ZIP. For example, substitute the actual version of a jar installed by your Minecraft launcher.
+
+```powershell
+.\litematic-preview.exe prepare-assets "$env:APPDATA\.minecraft\versions\1.21.1\1.21.1.jar"
+```
+
+Preparation writes a versioned, checksummed pack at `%LOCALAPPDATA%\LitematicPreview\assets.pack`. Imports are local and atomic. Preparing a different archive selects it. Remove the prepared file to return to fallback materials. A standalone resource pack can reference missing base-game assets, which use fallback rendering. The importer accepts one archive at a time. No Mojang assets are included.
+
+## Build and diagnose
+
+Use current stable Rust with the x64 MSVC toolchain and Visual Studio C++ Build Tools on Windows. From a source checkout:
+
+```powershell
+cargo build --locked --release --workspace
+.\scripts\install.ps1 -Dll .\target\release\litematic_shell.dll
+.\target\release\litematic-preview.exe render .\example.litematic .\example.png --size 640 --quality detailed
+```
+
+The renderer and diagnostic CLI also build on Linux. `render` always generates the build image and prints its cache/backend timings. A process can render offline with wgpu or use the CPU triangle rasterizer if graphics initialization or readback fails. Requests support square output from 1 to 2048 pixels. See the [benchmark and fixture commands](docs/performance.md).
+
+## Supported content
+
+- Schematic versions 5–7 with flattened Java block states and Minecraft data version 1519 or later. The reader retains unknown identifiers and properties. It does not run Mojang data migrations. Coordinates and signed dimensions work across multiple regions. A lexicographically later region replaces an earlier one where they overlap, including with air.
+- The renderer resolves JSON blockstate variants, multipart conditions, model parents, element/face geometry, rotations, texture references and common tints. Locally supplied models can represent slabs, stairs, fences and cutout plants. Missing assets use built-in shapes for common blocks and deterministic colors for unknown blocks.
+- Prepared texture tiles are 16×16 with nearest sampling. Animated textures use their first frame. Weighted model choices use the first alternative. Biome tints are approximations. Block entities, articulated entities, fluid surfaces, emissive materials, custom mod renderers and layered resource packs have limited or no representation. Fallback stairs are straight. Highly complex, intersecting transparent geometry can show approximate depth ordering.
+- Fast uses directional shading, face culling and batched geometry. Detailed adds a larger geometry budget, contact shading and supersampling through 1024 px. Both first attempt full voxel geometry. Sampling becomes coarser when occupied-cell or emitted-face budgets are exceeded. Sparse regions do not allocate a global bounding volume. Each profile keeps the same framing from the occupied world bounds.
+- Admission limits include 32 MiB compressed, 64 MiB expanded, about 16.8 million total region cells, 1,024 regions and 65,536 distinct states. NBT nesting, palette data, model complexity, overlap work and resource decoding also have limits. Oversized or unsupported files can show an unavailable preview.
+
+## Preview and cache behavior
+
+The thumbnail provider returns one premultiplied, top-down, 32-bit DIB at the requested size (capped at 2048). Explorer also maintains its own thumbnail cache, which can delay visible changes after replacing the asset pack. Try a fresh local copy of a schematic when diagnosing cached results.
+
+The Preview handler retains the stream on initialization and creates a child HWND on request. A COM-marshaled reference lets a worker read the bounded input. The pane tries available generated icon sizes, then a validated saved square ARGB image if present, then generates Fast if needed. A Litematica saved image can be a user screenshot with different framing. The Detailed replacement always renders the build. Resizes and selection changes cancel superseded generations. Pending stream reads or GPU submissions may finish before cancellation takes effect. Their old results cannot repaint a new selection.
+
+Each host reuses its device, atlas, pipelines and model data. Scene, mesh and image caches have respective budgets of 48, 64 and 24 MiB, exclusive of transient working memory. One expensive render runs per engine. Queued preview work has priority, and the shell permits up to two active preview callbacks per process. The disk cache holds up to 256 images or 128 MiB per directory. Keys include schematic content, renderer revision, prepared-asset identity, quality and size.
+
+Normal user processes cache under the Windows LocalAppData known folder. Low-integrity processes use LocalAppDataLow and can read medium-integrity images when allowed. The image subdirectory is `LitematicPreview\images-v1`. Elevated or unrecognized tokens skip disk caching. Unavailable cache paths fall back to memory.
+
+## Verification
+
+```powershell
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo run --release --locked -p litematic-core --example fixtures -- fixtures
+cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
+```
+
+The Windows workflow builds the x64 DLL, checks its PE exports, and exercises COM activation, DIB pixels/ownership, progressive paints, keyboard forwarding, resizing, selection changes and unload through the native harness. It also tests per-user installation and rollback. The registered smoke example requests a thumbnail via the Shell and a preview via the out-of-process class. Run it after installation with `cargo run --release --locked -p litematic-shell --example registered-smoke -- fixtures/small.litematic`. Check the Actions run for the outcome of each gate.
+
+**Desktop acceptance still requires an interactive Windows Explorer session.** Inspect Large and Extra large icons for several files, including one without a saved image. Open the Preview pane, resize it and navigate rapidly between distinct builds. Check that the final image follows selection, the shell remains responsive, and cached icons survive reopening the folder. Confirm file opening and uninstall on that machine. Windows ARM64 is untested.

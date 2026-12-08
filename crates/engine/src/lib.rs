@@ -344,7 +344,6 @@ impl Engine {
         }
         let renderer = &work.renderer.as_ref().unwrap().1;
         let actual = renderer.asset_revision().to_owned();
-        times.adapter = renderer.adapter_name().to_owned();
         times.setup = t.elapsed();
         let t = Instant::now();
         let mesh_key = (source, actual.clone(), quality);
@@ -377,6 +376,7 @@ impl Engine {
                 .render(&mesh, size, quality, cancel)?,
         );
         times.render = t.elapsed();
+        times.adapter = work.renderer.as_ref().unwrap().1.adapter_name().to_owned();
         check(cancel)?;
         if actual == revision {
             self.images

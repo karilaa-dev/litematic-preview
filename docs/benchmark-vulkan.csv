@@ -1,0 +1,91 @@
+input,repeat,quality,condition,cache,adapter,lookup_ms,parse_ms,setup_ms,mesh_ms,render_ms,total_ms
+"small","1","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.020,0.095,78.083,0.783,50.895,129.878
+"small","1","Fast","memory","memory image","",0.014,0.000,0.000,0.000,0.000,0.014
+"small","1","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.004,0.000,0.001,0.001,1.707,1.715
+"small","1","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.014,0.061,11.726,0.861,21.204,33.870
+"small","1","Detailed","memory","memory image","",0.018,0.000,0.000,0.000,0.000,0.018
+"small","1","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.004,0.001,0.001,0.001,15.586,15.595
+"small","2","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.013,0.071,11.412,0.765,7.588,19.853
+"small","2","Fast","memory","memory image","",0.014,0.000,0.000,0.000,0.000,0.014
+"small","2","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.003,0.001,0.001,0.001,1.837,1.844
+"small","2","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.013,0.068,11.791,0.750,17.695,30.322
+"small","2","Detailed","memory","memory image","",0.016,0.000,0.000,0.000,0.000,0.016
+"small","2","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.004,0.001,0.001,0.001,15.839,15.850
+"small","3","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.018,0.107,11.212,0.697,8.473,20.510
+"small","3","Fast","memory","memory image","",0.019,0.000,0.000,0.000,0.000,0.019
+"small","3","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.004,0.001,0.001,0.001,2.029,2.036
+"small","3","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.017,0.089,10.755,0.735,17.459,29.060
+"small","3","Detailed","memory","memory image","",0.020,0.000,0.000,0.000,0.000,0.020
+"small","3","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.004,0.001,0.000,0.001,13.658,13.667
+"small","4","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.024,0.105,12.804,0.921,10.685,24.542
+"small","4","Fast","memory","memory image","",0.016,0.000,0.000,0.000,0.000,0.016
+"small","4","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.003,0.000,0.000,0.001,2.043,2.050
+"small","4","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.029,0.080,11.271,0.680,20.696,32.760
+"small","4","Detailed","memory","memory image","",0.026,0.000,0.000,0.000,0.000,0.026
+"small","4","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.006,0.001,0.001,0.001,16.742,16.754
+"small","5","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.016,0.083,12.867,0.795,8.153,21.917
+"small","5","Fast","memory","memory image","",0.017,0.000,0.000,0.000,0.000,0.017
+"small","5","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.004,0.001,0.001,0.000,2.141,2.150
+"small","5","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.016,0.124,11.956,0.790,23.305,36.194
+"small","5","Detailed","memory","memory image","",0.014,0.000,0.000,0.000,0.000,0.014
+"small","5","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.004,0.001,0.001,0.001,14.677,14.688
+"medium","1","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.015,0.441,13.803,15.701,14.767,44.731
+"medium","1","Fast","memory","memory image","",0.021,0.000,0.000,0.000,0.000,0.021
+"medium","1","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.005,0.001,0.001,0.001,5.583,5.594
+"medium","1","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.025,0.514,11.338,12.285,26.734,50.901
+"medium","1","Detailed","memory","memory image","",0.022,0.000,0.000,0.000,0.000,0.022
+"medium","1","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.005,0.001,0.001,0.001,19.032,19.043
+"medium","2","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.022,0.469,12.525,14.748,14.108,41.876
+"medium","2","Fast","memory","memory image","",0.022,0.000,0.000,0.000,0.000,0.022
+"medium","2","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.005,0.001,0.001,0.001,6.775,6.786
+"medium","2","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.048,1.467,16.891,13.988,33.645,66.043
+"medium","2","Detailed","memory","memory image","",0.018,0.000,0.000,0.000,0.000,0.018
+"medium","2","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.005,0.001,0.001,0.001,20.512,20.523
+"medium","3","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.026,0.463,11.278,13.293,17.131,42.193
+"medium","3","Fast","memory","memory image","",0.016,0.000,0.000,0.000,0.000,0.016
+"medium","3","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.005,0.001,0.000,0.001,6.136,6.147
+"medium","3","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.017,0.415,11.460,12.173,24.023,48.091
+"medium","3","Detailed","memory","memory image","",0.019,0.000,0.000,0.000,0.000,0.019
+"medium","3","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.004,0.001,0.001,0.001,17.447,17.457
+"medium","4","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.018,0.416,10.802,12.443,13.916,37.597
+"medium","4","Fast","memory","memory image","",0.027,0.000,0.000,0.000,0.000,0.027
+"medium","4","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.010,0.001,0.001,0.001,6.624,6.640
+"medium","4","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.025,1.365,13.602,13.128,27.212,55.336
+"medium","4","Detailed","memory","memory image","",0.028,0.000,0.000,0.000,0.000,0.028
+"medium","4","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.005,0.001,0.001,0.001,19.213,19.225
+"medium","5","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.024,0.447,15.859,16.154,12.786,45.273
+"medium","5","Fast","memory","memory image","",0.017,0.000,0.000,0.000,0.000,0.017
+"medium","5","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.005,0.001,0.001,0.001,5.054,5.064
+"medium","5","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.016,0.441,11.008,13.026,31.282,55.777
+"medium","5","Detailed","memory","memory image","",0.034,0.000,0.000,0.000,0.000,0.034
+"medium","5","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.010,0.001,0.001,0.002,19.906,19.923
+"large","1","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.026,5.762,10.886,29.945,9.210,55.832
+"large","1","Fast","memory","memory image","",0.034,0.000,0.000,0.000,0.000,0.034
+"large","1","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.013,0.001,0.001,0.001,3.270,3.288
+"large","1","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.029,5.469,10.920,52.957,41.971,111.351
+"large","1","Detailed","memory","memory image","",0.035,0.000,0.000,0.000,0.000,0.035
+"large","1","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.014,0.001,0.001,0.001,20.421,20.441
+"large","2","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.029,5.845,11.159,32.224,13.774,63.034
+"large","2","Fast","memory","memory image","",0.082,0.000,0.000,0.000,0.000,0.082
+"large","2","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.026,0.000,0.001,0.001,4.083,4.114
+"large","2","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.029,4.819,11.107,51.400,39.526,106.886
+"large","2","Detailed","memory","memory image","",0.028,0.000,0.000,0.000,0.000,0.028
+"large","2","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.014,0.001,0.001,0.001,22.617,22.637
+"large","3","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.031,5.753,10.333,31.938,12.217,60.276
+"large","3","Fast","memory","memory image","",0.049,0.000,0.000,0.000,0.000,0.049
+"large","3","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.030,0.001,0.001,0.000,3.807,3.843
+"large","3","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.037,5.947,11.350,47.251,32.139,96.728
+"large","3","Detailed","memory","memory image","",0.031,0.000,0.000,0.000,0.000,0.031
+"large","3","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.014,0.001,0.001,0.001,20.201,20.220
+"large","4","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.029,5.818,11.093,31.636,9.333,57.912
+"large","4","Fast","memory","memory image","",0.032,0.000,0.000,0.000,0.000,0.032
+"large","4","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.013,0.001,0.001,0.001,4.535,4.554
+"large","4","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.045,18.271,20.240,68.307,34.159,141.026
+"large","4","Detailed","memory","memory image","",0.042,0.000,0.000,0.000,0.000,0.042
+"large","4","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.027,0.001,0.001,0.001,19.148,19.181
+"large","5","Fast","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.047,17.114,17.658,36.560,9.270,80.652
+"large","5","Fast","memory","memory image","",0.035,0.000,0.000,0.000,0.000,0.035
+"large","5","Fast","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.013,0.001,0.000,0.001,2.457,2.474
+"large","5","Detailed","cold","rendered","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.031,5.034,12.330,47.392,39.464,104.257
+"large","5","Detailed","memory","memory image","",0.053,0.000,0.000,0.000,0.000,0.053
+"large","5","Detailed","mesh","mesh","llvmpipe (LLVM 23.1.3, 256 bits) (Vulkan)",0.032,0.001,0.001,0.001,18.871,18.909

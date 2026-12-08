@@ -52,7 +52,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path dist
           Copy-Item target/release/litematic_shell.dll,target/release/litematic-preview.exe,README.md -Destination dist
-          Copy-Item scripts -Destination dist -Recurse
+          Copy-Item scripts,docs -Destination dist -Recurse
           $ext = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Classes\.litematic')
           $ext.SetValue('','Fixture.Open'); $ext.Dispose()
           ./dist/scripts/install.ps1
@@ -60,6 +60,8 @@ jobs:
           if ($association -ne 'Fixture.Open') { throw 'Changed file-open association' }
           $class = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.litematic\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}','','')
           if ($class -ne '{42F71B69-0D5E-48DE-95A4-35EAF6068402}') { throw 'Preview registration failed' }
+          cargo run --release --locked -p litematic-shell --example registered-smoke -- fixtures/small.litematic
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./dist/scripts/uninstall.ps1
           if (Test-Path 'HKCU:\Software\Classes\.litematic\shellex') { throw 'Registration rollback failed' }
           if ([Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.litematic','','') -ne 'Fixture.Open') { throw 'Lost association during uninstall' }
