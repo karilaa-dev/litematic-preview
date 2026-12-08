@@ -117,3 +117,6 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     ensure!(!cancel.load(Ordering::Relaxed), "render cancelled");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

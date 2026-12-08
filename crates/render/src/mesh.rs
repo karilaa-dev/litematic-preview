@@ -89,6 +89,7 @@ fn build_stride(
 ) -> Result<Option<Mesh>> {
     check(cancel)?;
     let mut cells = HashMap::new();
+    let mut overlap_budget = 64_000_000usize;
     let mut min = I64Vec3::splat(i64::MAX);
     let mut max = I64Vec3::splat(i64::MIN);
     for (i, r) in scene.regions.iter().enumerate() {
@@ -107,11 +108,40 @@ fn build_stride(
         }
         let sx = r.size[0] as usize;
         let sz = r.size[2] as usize;
+        // Later regions replace even with air. Mark intersecting runs once instead of
+        // searching every later region for every voxel in a large base region.
+        let mut covered = if later.is_empty() {
+            Vec::new()
+        } else {
+            vec![false; r.blocks.len()]
+        };
+        for other in later {
+            let lo: [usize; 3] = std::array::from_fn(|k| {
+                (i64::from(other.min[k]) - i64::from(r.min[k])).max(0) as usize
+            });
+            let hi: [usize; 3] = std::array::from_fn(|k| {
+                (i64::from(other.min[k]) + i64::from(other.size[k]) - i64::from(r.min[k]))
+                    .min(i64::from(r.size[k])) as usize
+            });
+            let count = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+            overlap_budget = overlap_budget
+                .checked_sub(count)
+                .ok_or_else(|| anyhow::anyhow!("overlapping regions exceed work limit"))?;
+            for y in lo[1]..hi[1] {
+                for z in lo[2]..hi[2] {
+                    if (y + z) % 512 == 0 {
+                        check(cancel)?
+                    }
+                    let offset = (y * sz + z) * sx;
+                    covered[offset + lo[0]..offset + hi[0]].fill(true);
+                }
+            }
+        }
         for (n, &state) in r.blocks.iter().enumerate() {
             if n % 4096 == 0 {
                 check(cancel)?
             }
-            if state == 0 {
+            if state == 0 || covered.get(n) == Some(&true) {
                 continue;
             }
             let p = I64Vec3::new(
@@ -119,16 +149,15 @@ fn build_stride(
                 i64::from(r.min[1]) + (n / sx / sz) as i64,
                 i64::from(r.min[2]) + (n / sx % sz) as i64,
             );
-            if later
-                .iter()
-                .any(|b| b.block_at(p.as_ivec3().to_array()).is_some())
-            {
-                continue;
-            }
             min = min.min(p);
             max = max.max(p + I64Vec3::ONE);
             let cell = p.div_euclid(I64Vec3::splat(stride));
-            cells.entry(cell).or_insert(state);
+            // Use the representative material closest to the camera in coarse cells.
+            let distance = p.element_sum();
+            let sample = cells.entry(cell).or_insert((state, distance));
+            if distance > sample.1 {
+                *sample = (state, distance)
+            }
         }
     }
     let mut mesh = Mesh {
@@ -150,11 +179,11 @@ fn build_stride(
     keys.sort_unstable_by_key(|(p, _)| (p.y, p.z, p.x));
     // Resolve all used states before neighbour tests, independent of traversal order.
     for (_, state) in &keys {
-        if let std::collections::hash_map::Entry::Vacant(entry) = palette.entry(**state) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = palette.entry(state.0) {
             check(cancel)?;
             let spec = scene
                 .palette
-                .get(**state as usize)
+                .get(state.0 as usize)
                 .ok_or_else(|| anyhow::anyhow!("invalid global state"))?;
             let m = if stride == 1 && model_quads < 100_000 {
                 assets.model(spec)
@@ -174,7 +203,7 @@ fn build_stride(
             entry.insert(m);
         }
     }
-    for (i, (&cell, &state)) in keys.into_iter().enumerate() {
+    for (i, (&cell, &(state, _))) in keys.into_iter().enumerate() {
         if i % 128 == 0 {
             check(cancel)?
         }
@@ -189,7 +218,7 @@ fn build_stride(
                 |id: &u32| -> bool { stride > 1 || palette.get(id).is_some_and(|m| m.opaque_cube) };
             if let Some(dir) = face.cull {
                 let neighbour = cell + I64Vec3::from_array(dir.map(i64::from));
-                if let Some(id) = cells.get(&neighbour) {
+                if let Some((id, _)) = cells.get(&neighbour) {
                     if occludes(id) {
                         continue;
                     }

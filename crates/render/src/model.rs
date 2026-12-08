@@ -370,6 +370,22 @@ impl Assets {
                 }
             }
         }
+        // Unstripped logs have dark bark on the long sides. The selected axis
+        // determines which pair of faces exposes the lighter end grain.
+        if tile == 0 && name.ends_with("_log") && !name.starts_with("stripped_") {
+            let axis = match prop("axis") {
+                "x" => Vec3::X,
+                "z" => Vec3::Z,
+                _ => Vec3::Y,
+            };
+            for face in &mut faces {
+                if face.normal.dot(axis).abs() < 0.5 {
+                    for channel in &mut face.color[..3] {
+                        *channel = (u16::from(*channel) * 68 / 100) as u8;
+                    }
+                }
+            }
+        }
         Model { faces, opaque_cube }
     }
 }
@@ -395,6 +411,17 @@ pub(crate) fn base_color(name: &str) -> [u8; 4] {
         ("red", [170, 61, 55]),
         ("black", [49, 46, 53]),
     ];
+    if n.contains("copper") {
+        return if n.contains("oxidized") {
+            [78, 153, 130, 255]
+        } else if n.contains("weathered") {
+            [113, 147, 119, 255]
+        } else if n.contains("exposed") {
+            [169, 133, 108, 255]
+        } else {
+            [191, 119, 83, 255]
+        };
+    }
     if let Some((_, [r, g, b])) = dyes
         .iter()
         .find(|(s, _)| n.strip_prefix(s).is_some_and(|x| x.starts_with('_')))
@@ -404,11 +431,13 @@ pub(crate) fn base_color(name: &str) -> [u8; 4] {
     let materials = [
         ("grass", [110, 156, 74]),
         ("leaves", [75, 139, 66]),
+        ("mossy", [114, 126, 100]),
         ("moss", [98, 139, 71]),
         ("sapling", [104, 158, 74]),
         ("water", [73, 139, 206]),
         ("sand", [215, 203, 155]),
         ("glass", [171, 222, 224]),
+        ("pale_oak", [205, 201, 189]),
         ("cherry", [215, 164, 168]),
         ("birch", [211, 192, 142]),
         ("dark_oak", [90, 66, 44]),
@@ -417,14 +446,17 @@ pub(crate) fn base_color(name: &str) -> [u8; 4] {
         ("jungle", [164, 123, 88]),
         ("acacia", [173, 99, 68]),
         ("mangrove", [139, 73, 68]),
-        ("brick", [161, 96, 81]),
-        ("copper", [191, 119, 83]),
+        ("nether_brick", [74, 46, 54]),
+        ("mud_brick", [146, 107, 83]),
+        ("prismarine", [105, 164, 154]),
         ("iron", [192, 192, 188]),
         ("gold", [238, 195, 66]),
         ("quartz", [226, 220, 201]),
         ("snow", [230, 241, 242]),
         ("deepslate", [87, 87, 96]),
+        ("blackstone", [65, 58, 68]),
         ("stone", [139, 140, 141]),
+        ("brick", [161, 96, 81]),
         ("dirt", [137, 99, 67]),
         ("obsidian", [53, 44, 67]),
         ("lava", [238, 115, 41]),
