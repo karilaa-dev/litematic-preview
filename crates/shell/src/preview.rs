@@ -14,6 +14,7 @@ pub(crate) struct Preview {
     parent: Cell<HWND>,
     rect: Cell<RECT>,
     site: RefCell<Option<IUnknown>>,
+    frame: RefCell<Option<IPreviewHandlerFrame>>,
     pane: RefCell<Option<Rc<Pane>>>,
 }
 impl Interfaces<4> for Preview {
@@ -161,8 +162,7 @@ impl IPreviewHandler_Impl for Object<Preview, 4> {
         if msg.is_null() {
             return Err(E_POINTER.into());
         }
-        let site = self.site.borrow().clone();
-        let frame = site.and_then(|site| site.cast::<IPreviewHandlerFrame>().ok());
+        let frame = self.frame.borrow().clone();
         let hr = match frame {
             Some(frame) => unsafe { (frame.vtable().TranslateAccelerator)(frame.as_raw(), msg) },
             None => S_FALSE,
@@ -177,6 +177,8 @@ impl IPreviewHandler_Impl for Object<Preview, 4> {
 }
 impl IObjectWithSite_Impl for Object<Preview, 4> {
     fn SetSite(&self, site: Ref<IUnknown>) -> Result<()> {
+        let frame = site.as_ref().and_then(|s| s.cast().ok());
+        self.frame.replace(frame);
         self.site.replace(site.as_ref().cloned());
         Ok(())
     }

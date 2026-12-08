@@ -30,6 +30,22 @@ mod smoke {
     const THUMB: GUID = GUID::from_u128(0x42f71b69_0d5e_48de_95a4_35eaf6068401);
     const PREVIEW: GUID = GUID::from_u128(0x42f71b69_0d5e_48de_95a4_35eaf6068402);
 
+    #[implement(IPreviewHandlerFrame, Agile = false)]
+    struct HostFrame;
+    #[allow(non_snake_case)]
+    impl IPreviewHandlerFrame_Impl for HostFrame_Impl {
+        fn GetWindowContext(&self) -> Result<PREVIEWHANDLERFRAMEINFO> {
+            Err(E_NOTIMPL.into())
+        }
+        fn TranslateAccelerator(&self, msg: *const MSG) -> Result<()> {
+            if unsafe { (*msg).wParam } == WPARAM(9) {
+                Ok(())
+            } else {
+                Err(S_FALSE.into())
+            }
+        }
+    }
+
     pub unsafe fn run() -> Result<()> {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
         assert_eq!(
@@ -124,7 +140,21 @@ mod smoke {
         let preview = source.cast::<IPreviewHandler>()?;
         let ole = source.cast::<IOleWindow>()?;
         let site = source.cast::<IObjectWithSite>()?;
+        let frame: IPreviewHandlerFrame = HostFrame.into();
+        site.SetSite(&frame)?;
+        assert_eq!(site.GetSite::<IPreviewHandlerFrame>()?, frame);
+        let accelerator = preview.vtable().TranslateAccelerator;
+        let mut msg = MSG {
+            message: WM_KEYDOWN,
+            wParam: WPARAM(9),
+            ..Default::default()
+        };
+        assert_eq!(accelerator(preview.as_raw(), &msg), S_OK);
+        msg.wParam = WPARAM(32);
+        assert_eq!(accelerator(preview.as_raw(), &msg), S_FALSE);
         site.SetSite(None)?;
+        msg.wParam = WPARAM(9);
+        assert_eq!(accelerator(preview.as_raw(), &msg), S_FALSE);
         let host = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
@@ -153,6 +183,23 @@ mod smoke {
             preview.Unload()?;
             assert!(!IsWindow(Some(child)).as_bool());
         }
+        // Change the source after cancelling in-flight jobs. This selection
+        // cannot produce an image, so any Fast or Detailed paint is stale.
+        init(&source, b"invalid")?;
+        preview.DoPreview()?;
+        let invalid_child = ole.GetWindow()?;
+        let timeout = Instant::now() + Duration::from_secs(30);
+        loop {
+            pump_one();
+            match title(invalid_child).as_str() {
+                "Preview unavailable" => break,
+                "Litematic Preview" => {}
+                other => panic!("previous selection painted into invalid preview: {other}"),
+            }
+            assert!(Instant::now() < timeout, "malformed input remained pending");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        preview.Unload()?;
         init(&source, &data)?;
         preview.DoPreview()?;
         rect.right -= 28;
@@ -167,15 +214,8 @@ mod smoke {
         loop {
             // Handle a single timer dispatch before sampling so a cached detail
             // finishing immediately after Fast still exposes both painted states.
-            let mut msg = MSG::default();
-            if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            let mut title = [0; 64];
-            let n = GetWindowTextW(child, &mut title) as usize;
-            let title = String::from_utf16_lossy(&title[..n]);
-            match title.as_str() {
+            pump_one();
+            match title(child).as_str() {
                 "Quick schematic preview" if quick.is_none() => {
                     quick = Some(painted(child, actual)?)
                 }
@@ -205,6 +245,18 @@ mod smoke {
         CoUninitialize();
         println!("Quick and detailed paints, resize, rapid unload, host destruction and DLL unload passed");
         Ok(())
+    }
+    unsafe fn pump_one() {
+        let mut msg = MSG::default();
+        if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    unsafe fn title(hwnd: HWND) -> String {
+        let mut buf = [0; 64];
+        let n = GetWindowTextW(hwnd, &mut buf) as usize;
+        String::from_utf16_lossy(&buf[..n])
     }
     unsafe fn init(source: &IInitializeWithStream, data: &[u8]) -> Result<()> {
         let stream = SHCreateMemStream(Some(data)).unwrap();
