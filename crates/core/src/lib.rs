@@ -187,28 +187,43 @@ fn decode_preview(bytes: &[u8]) -> Option<Preview> {
     })
 }
 
+fn admitted(bytes: &[u8], cancel: &AtomicBool) -> Result<(Vec<u8>, Option<Preview>)> {
+    let nbt = inflate(bytes, cancel)?;
+    let preview = nbt::validate(&nbt, cancel)?.and_then(decode_preview);
+    check_cancel(cancel)?;
+    Ok((nbt, preview))
+}
+
 /// Extract the optional saved image without deserializing the voxel grid.
 pub fn embedded(bytes: &[u8], cancel: &AtomicBool) -> Result<Option<Preview>> {
-    let nbt = inflate(bytes, cancel)?;
-    Ok(nbt::validate(&nbt, cancel)?.and_then(decode_preview))
+    Ok(admitted(bytes, cancel)?.1)
+}
+
+#[derive(Debug)]
+pub enum Quick {
+    Preview(Preview),
+    Scene(Scene),
+}
+
+/// Obtain a saved image, or decode the scene for generated previews.
+/// The fallback reuses the same admitted, inflated NBT.
+pub fn parse_quick(bytes: &[u8], cancel: &AtomicBool) -> Result<Quick> {
+    let (nbt, preview) = admitted(bytes, cancel)?;
+    match preview {
+        Some(image) => Ok(Quick::Preview(image)),
+        None => decode_scene(&nbt, None, cancel).map(Quick::Scene),
+    }
 }
 
 pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Scene> {
-    let nbt = inflate(bytes, cancel)?;
-    let preview = nbt::validate(&nbt, cancel)?.and_then(decode_preview);
+    let (nbt, preview) = admitted(bytes, cancel)?;
+    decode_scene(&nbt, preview, cancel)
+}
+
+fn decode_scene(nbt: &[u8], preview: Option<Preview>, cancel: &AtomicBool) -> Result<Scene> {
     let raw: Document =
-        fastnbt::from_bytes_with_opts(&nbt, fastnbt::DeOpts::new().max_seq_len(MAX_EXPANDED_BYTES))
+        fastnbt::from_bytes_with_opts(nbt, fastnbt::DeOpts::new().max_seq_len(MAX_EXPANDED_BYTES))
             .context("invalid schematic fields")?;
-    ensure!(
-        (5..=7).contains(&raw.version),
-        "unsupported litematic version {}",
-        raw.version
-    );
-    ensure!(
-        raw.minecraft_data_version >= 1519,
-        "pre-flattening Minecraft block states are unsupported"
-    );
-    ensure!(raw.regions.len() <= MAX_REGIONS, "too many regions");
 
     let air = BlockState {
         name: "minecraft:air".into(),

@@ -224,3 +224,43 @@ fn highly_compressible_input_cannot_expand_past_budget() {
     let err = parse(&payload, &RUN).unwrap_err().to_string();
     assert!(err.contains("expanded schematic"), "{err}");
 }
+
+#[test]
+fn quick_returns_saved_image_before_voxel_decode_and_checks_versions() {
+    use litematic_core::{parse_quick, Quick};
+    // The container and pixels are valid. The claimed two-bit block grid
+    // is truncated, so a full scene decode would fail.
+    let mut doc = file(nbt!({"R":region(0, 40, vec![1])}));
+    fields(&mut doc).insert(
+        "Metadata".into(),
+        nbt!({"PreviewImageData":IntArray::new(vec![0x70345678])}),
+    );
+    let bytes = emit(&doc);
+    let Quick::Preview(p) = parse_quick(&bytes, &RUN).unwrap() else {
+        panic!("expected saved preview")
+    };
+    assert_eq!(p.rgba, [0x34, 0x56, 0x78, 0x70]);
+    assert!(parse(&bytes, &RUN).is_err());
+    fields(&mut doc).insert("Version".into(), nbt!(99));
+    assert!(parse_quick(&emit(&doc), &RUN).is_err());
+}
+
+#[test]
+fn quick_decodes_scene_when_preview_missing_or_invalid() {
+    use litematic_core::{parse_quick, Quick};
+    let mut doc = file(nbt!({"R":region(-1,-3,vec![9])}));
+    for metadata in [
+        nbt!({}),
+        nbt!({"PreviewImageData":IntArray::new(vec![1,2])}),
+    ] {
+        fields(&mut doc).insert("Metadata".into(), metadata);
+        let Quick::Scene(scene) = parse_quick(&emit(&doc), &RUN).unwrap() else {
+            panic!("expected generated fallback")
+        };
+        assert_eq!(
+            scene.palette[scene.block_at([-2, -2, 4]) as usize].name,
+            "mod:sapphire"
+        );
+        assert!(scene.preview.is_none());
+    }
+}

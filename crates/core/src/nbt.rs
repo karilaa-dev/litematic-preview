@@ -22,6 +22,9 @@ struct Cursor<'a, 'c> {
     rest: &'a [u8],
     nodes: usize,
     regions: usize,
+    has_regions: bool,
+    has_version: bool,
+    has_data_version: bool,
     palette_entries: usize,
     palette_bytes: usize,
     preview: Option<&'a [u8]>,
@@ -115,7 +118,34 @@ impl<'a> Cursor<'a, '_> {
                 }
                 let key = self.string()?;
                 let location = match (here, key) {
-                    (Location::Root, b"Regions") => Location::Regions,
+                    (Location::Root, b"Regions") => {
+                        ensure!(!self.has_regions, "duplicate Regions field");
+                        self.has_regions = true;
+                        Location::Regions
+                    }
+                    (Location::Root, b"Version" | b"MinecraftDataVersion") => {
+                        ensure!(child == 3, "expected integer version field");
+                        let version = i32::from_be_bytes(self.take(4)?.try_into()?);
+                        if key == b"Version" {
+                            ensure!(!self.has_version, "duplicate Version field");
+                            ensure!(
+                                (5..=7).contains(&version),
+                                "unsupported litematic version {version}"
+                            );
+                            self.has_version = true;
+                        } else {
+                            ensure!(
+                                !self.has_data_version,
+                                "duplicate MinecraftDataVersion field"
+                            );
+                            ensure!(
+                                version >= 1519,
+                                "pre-flattening Minecraft block states are unsupported"
+                            );
+                            self.has_data_version = true;
+                        }
+                        continue;
+                    }
                     (Location::Regions, _) => {
                         self.regions += 1;
                         ensure!(self.regions <= super::MAX_REGIONS, "too many regions");
@@ -151,6 +181,9 @@ pub(super) fn validate<'a>(nbt: &'a [u8], cancel: &AtomicBool) -> Result<Option<
         rest: nbt,
         nodes: 0,
         regions: 0,
+        has_regions: false,
+        has_version: false,
+        has_data_version: false,
         palette_entries: 0,
         palette_bytes: 0,
         preview: None,
@@ -160,5 +193,9 @@ pub(super) fn validate<'a>(nbt: &'a [u8], cancel: &AtomicBool) -> Result<Option<
     cursor.string()?;
     cursor.value(10, 0, Location::Root)?;
     ensure!(cursor.rest.is_empty(), "trailing NBT data");
+    ensure!(
+        cursor.has_regions && cursor.has_version && cursor.has_data_version,
+        "missing required schematic header fields"
+    );
     Ok(cursor.preview)
 }
