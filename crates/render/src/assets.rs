@@ -5,10 +5,12 @@ use image::{imageops, ImageReader};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
     io::{Cursor, Read, Write},
     path::Path,
+    sync::{Arc, Mutex},
 };
 use zip::ZipArchive;
 
@@ -27,33 +29,134 @@ pub(crate) struct Index {
     pub models: JsonFiles,
     pub tiles: BTreeMap<String, u16>,
 }
-type Models = std::sync::Mutex<
-    lru::LruCache<litematic_core::BlockState, std::sync::Arc<crate::model::Model>>,
->;
+
+type Models = Mutex<lru::LruCache<litematic_core::BlockState, Arc<crate::model::Model>>>;
+type RawModels = Mutex<HashMap<String, Option<Arc<crate::model::RawModel>>>>;
+
 fn model_cache() -> Models {
     Models::new(lru::LruCache::new(
-        std::num::NonZeroUsize::new(256).unwrap(),
+        std::num::NonZeroUsize::new(512).unwrap(),
     ))
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Alpha {
+    Solid = 0,
+    Cutout = 1,
+    Blend = 2,
+}
+
+pub(crate) enum PackIndex {
+    #[cfg(litematic_embedded_assets)]
+    Embedded {
+        pack: &'static [u8],
+        idx: &'static [u8],
+        states_off: usize,
+        states_len: usize,
+        models_off: usize,
+        models_len: usize,
+        tiles_off: usize,
+        tiles_len: usize,
+    },
+    Dynamic(Index),
+}
+
+#[cfg(litematic_embedded_assets)]
+fn read_u32_le(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+}
+
+#[cfg(litematic_embedded_assets)]
+fn binary_search_str<'a>(
+    pack: &'a [u8],
+    idx: &[u8],
+    base: usize,
+    len: usize,
+    key: &[u8],
+) -> Option<&'a [u8]> {
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = base + mid * 16;
+        let ko = read_u32_le(idx, off) as usize;
+        let kl = read_u32_le(idx, off + 4) as usize;
+        match pack[ko..ko + kl].cmp(key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                let vo = read_u32_le(idx, off + 8) as usize;
+                let vl = read_u32_le(idx, off + 12) as usize;
+                return Some(&pack[vo..vo + vl]);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(litematic_embedded_assets)]
+fn binary_search_tile(pack: &[u8], idx: &[u8], base: usize, len: usize, key: &[u8]) -> Option<u16> {
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let off = base + mid * 12;
+        let ko = read_u32_le(idx, off) as usize;
+        let kl = read_u32_le(idx, off + 4) as usize;
+        match pack[ko..ko + kl].cmp(key) {
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+            std::cmp::Ordering::Equal => {
+                let tile = u16::from_le_bytes(idx[off + 8..off + 10].try_into().unwrap());
+                return Some(tile);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) struct Assets {
     pub models: Models,
-    pub index: Index,
-    pub pixels: Vec<u8>,
-    pub revision: String,
-    pub alpha: Vec<Alpha>,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Alpha {
-    Solid,
-    Cutout,
-    Blend,
+    pub raw_models: RawModels,
+    pub store: PackIndex,
+    pub pixels: Cow<'static, [u8]>,
+    pub revision: Cow<'static, str>,
+    pub alpha: Cow<'static, [u8]>,
 }
 
 impl Assets {
     pub fn default_pack() -> Result<Self> {
         #[cfg(litematic_embedded_assets)]
         {
-            Self::decode(include_bytes!(concat!(env!("OUT_DIR"), "/default.pack")))
+            static PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.pack"));
+            static IDX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.idx"));
+            let json_len = read_u32_le(PACK, 40) as usize;
+            let states_len = read_u32_le(IDX, 0) as usize;
+            let models_len = read_u32_le(IDX, 4) as usize;
+            let tiles_len = read_u32_le(IDX, 8) as usize;
+            let alpha_len = read_u32_le(IDX, 12) as usize;
+            let states_off = 16;
+            let models_off = states_off + states_len * 16;
+            let tiles_off = models_off + models_len * 16;
+            let alpha_off = tiles_off + tiles_len * 12;
+            Ok(Self {
+                models: model_cache(),
+                raw_models: Mutex::new(HashMap::new()),
+                store: PackIndex::Embedded {
+                    pack: PACK,
+                    idx: IDX,
+                    states_off,
+                    states_len,
+                    models_off,
+                    models_len,
+                    tiles_off,
+                    tiles_len,
+                },
+                pixels: Cow::Borrowed(&PACK[44 + json_len..]),
+                revision: Cow::Borrowed(crate::DEFAULT_ASSET_REVISION),
+                alpha: Cow::Borrowed(&IDX[alpha_off..alpha_off + alpha_len]),
+            })
         }
         #[cfg(not(litematic_embedded_assets))]
         {
@@ -63,14 +166,100 @@ impl Assets {
 
     #[cfg(any(test, not(litematic_embedded_assets)))]
     pub fn fallback() -> Self {
+        static WHITE_ROW: [u8; WIDTH * TILE * 4] = [255; WIDTH * TILE * 4];
+        static SOLID_ALPHA: [u8; PER_ROW] = [Alpha::Solid as u8; PER_ROW];
         Self {
             models: model_cache(),
-            index: Index::default(),
-            pixels: vec![255; WIDTH * TILE * 4],
-            revision: "builtin-1".into(),
-            alpha: vec![Alpha::Solid; PER_ROW],
+            raw_models: Mutex::new(HashMap::new()),
+            store: PackIndex::Dynamic(Index::default()),
+            pixels: Cow::Borrowed(&WHITE_ROW),
+            revision: Cow::Borrowed("builtin-1"),
+            alpha: Cow::Borrowed(&SOLID_ALPHA),
         }
     }
+
+    #[cfg(test)]
+    pub fn dynamic_index_mut(&mut self) -> &mut Index {
+        match &mut self.store {
+            PackIndex::Dynamic(idx) => idx,
+            #[cfg(litematic_embedded_assets)]
+            PackIndex::Embedded { .. } => panic!("cannot mutate embedded asset pack"),
+        }
+    }
+
+    #[cfg(all(test, litematic_embedded_assets))]
+    pub fn has_entries(&self) -> bool {
+        match &self.store {
+            #[cfg(litematic_embedded_assets)]
+            PackIndex::Embedded {
+                states_len,
+                models_len,
+                tiles_len,
+                ..
+            } => *states_len > 0 || *models_len > 0 || *tiles_len > 0,
+            PackIndex::Dynamic(idx) => {
+                !idx.models.is_empty() || !idx.tiles.is_empty() || !idx.states.is_empty()
+            }
+        }
+    }
+
+    #[inline]
+    pub fn alpha_of(&self, tile: u16) -> Alpha {
+        match self.alpha[usize::from(tile)] {
+            1 => Alpha::Cutout,
+            2 => Alpha::Blend,
+            _ => Alpha::Solid,
+        }
+    }
+
+    pub fn state_json(&self, name: &str) -> Option<Cow<'_, str>> {
+        match &self.store {
+            #[cfg(litematic_embedded_assets)]
+            PackIndex::Embedded {
+                pack,
+                idx,
+                states_off,
+                states_len,
+                ..
+            } => {
+                let raw = binary_search_str(pack, idx, *states_off, *states_len, name.as_bytes())?;
+                serde_json::from_slice::<String>(raw).ok().map(Cow::Owned)
+            }
+            PackIndex::Dynamic(idx) => idx.states.get(name).map(|s| Cow::Borrowed(s.as_str())),
+        }
+    }
+
+    pub fn model_json(&self, id: &str) -> Option<Cow<'_, str>> {
+        match &self.store {
+            #[cfg(litematic_embedded_assets)]
+            PackIndex::Embedded {
+                pack,
+                idx,
+                models_off,
+                models_len,
+                ..
+            } => {
+                let raw = binary_search_str(pack, idx, *models_off, *models_len, id.as_bytes())?;
+                serde_json::from_slice::<String>(raw).ok().map(Cow::Owned)
+            }
+            PackIndex::Dynamic(idx) => idx.models.get(id).map(|s| Cow::Borrowed(s.as_str())),
+        }
+    }
+
+    pub fn tile_id(&self, name: &str) -> Option<u16> {
+        match &self.store {
+            #[cfg(litematic_embedded_assets)]
+            PackIndex::Embedded {
+                pack,
+                idx,
+                tiles_off,
+                tiles_len,
+                ..
+            } => binary_search_tile(pack, idx, *tiles_off, *tiles_len, name.as_bytes()),
+            PackIndex::Dynamic(idx) => idx.tiles.get(name).copied(),
+        }
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         let mut bytes = Vec::new();
         File::open(path)?
@@ -111,23 +300,41 @@ impl Assets {
             index.tiles.values().all(|t| usize::from(*t) < count),
             "invalid texture reference"
         );
-        let mut alpha = vec![Alpha::Solid; count];
-        for (i, p) in pixels.as_chunks::<4>().0.iter().enumerate() {
-            let a = &mut alpha[(i / WIDTH / TILE) * PER_ROW + (i % WIDTH / TILE)];
-            if p[3] != 0 && p[3] != 255 {
-                *a = Alpha::Blend;
-            } else if p[3] == 0 && *a == Alpha::Solid {
-                *a = Alpha::Cutout;
+        let mut alpha = vec![Alpha::Solid as u8; count];
+        let tile_rows = count / PER_ROW;
+        for tr in 0..tile_rows {
+            for y in 0..TILE {
+                let row_base = ((tr * TILE + y) * WIDTH) * 4;
+                for tc in 0..PER_ROW {
+                    let a = &mut alpha[tr * PER_ROW + tc];
+                    if *a == Alpha::Blend as u8 {
+                        continue;
+                    }
+                    let start = row_base + tc * TILE * 4;
+                    let slice = &pixels[start..start + TILE * 4];
+                    for x in 0..TILE {
+                        let av = slice[x * 4 + 3];
+                        if av != 0 && av != 255 {
+                            *a = Alpha::Blend as u8;
+                            break;
+                        } else if av == 0 {
+                            *a = Alpha::Cutout as u8;
+                        }
+                    }
+                }
             }
         }
         Ok(Self {
             models: model_cache(),
-            index,
-            pixels: pixels.to_vec(),
-            revision,
-            alpha,
+            raw_models: Mutex::new(HashMap::new()),
+            store: PackIndex::Dynamic(index),
+            pixels: Cow::Owned(pixels.to_vec()),
+            revision: Cow::Owned(revision),
+            alpha: Cow::Owned(alpha),
         })
     }
+
+    #[inline]
     pub fn uv(&self, tile: u16, uv: [f32; 2]) -> [f32; 2] {
         let t = tile as usize;
         let height = self.pixels.len() / (4 * WIDTH);

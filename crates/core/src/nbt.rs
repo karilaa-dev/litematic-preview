@@ -1,6 +1,7 @@
 //! Admission control before Serde visits a user-supplied NBT document. In
 //! particular, skipped entity tags must obey the same depth/size limits.
 use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 
 const MAX_NODES: usize = 1_000_000;
@@ -18,6 +19,11 @@ enum Location {
     Other,
 }
 
+pub(super) struct Validated<'a> {
+    pub preview: Option<&'a [u8]>,
+    pub region_words: BTreeMap<&'a [u8], &'a [u8]>,
+}
+
 struct Cursor<'a, 'c> {
     rest: &'a [u8],
     nodes: usize,
@@ -28,6 +34,8 @@ struct Cursor<'a, 'c> {
     palette_entries: usize,
     palette_bytes: usize,
     preview: Option<&'a [u8]>,
+    current_region: Option<&'a [u8]>,
+    region_words: BTreeMap<&'a [u8], &'a [u8]>,
     cancel: &'c AtomicBool,
 }
 
@@ -75,6 +83,10 @@ impl<'a> Cursor<'a, '_> {
                 let bytes = self.array(tag)?;
                 if tag == 11 && matches!(here, Location::Preview) {
                     self.preview = Some(bytes);
+                } else if tag == 12 && matches!(here, Location::Words) {
+                    if let Some(name) = self.current_region {
+                        self.region_words.insert(name, bytes);
+                    }
                 }
             }
             8 => {
@@ -150,6 +162,7 @@ impl<'a> Cursor<'a, '_> {
                         self.regions += 1;
                         ensure!(self.regions <= super::MAX_REGIONS, "too many regions");
                         ensure!(key.len() <= 1024, "region name exceeds limit");
+                        self.current_region = Some(key);
                         Location::Region
                     }
                     (Location::Region, b"BlockStatePalette") => Location::Palette,
@@ -176,7 +189,7 @@ impl<'a> Cursor<'a, '_> {
     }
 }
 
-pub(super) fn validate<'a>(nbt: &'a [u8], cancel: &AtomicBool) -> Result<Option<&'a [u8]>> {
+pub(super) fn validate<'a>(nbt: &'a [u8], cancel: &AtomicBool) -> Result<Validated<'a>> {
     let mut cursor = Cursor {
         rest: nbt,
         nodes: 0,
@@ -187,6 +200,8 @@ pub(super) fn validate<'a>(nbt: &'a [u8], cancel: &AtomicBool) -> Result<Option<
         palette_entries: 0,
         palette_bytes: 0,
         preview: None,
+        current_region: None,
+        region_words: BTreeMap::new(),
         cancel,
     };
     ensure!(cursor.byte()? == 10, "expected NBT root compound");
@@ -197,5 +212,8 @@ pub(super) fn validate<'a>(nbt: &'a [u8], cancel: &AtomicBool) -> Result<Option<
         cursor.has_regions && cursor.has_version && cursor.has_data_version,
         "missing required schematic header fields"
     );
-    Ok(cursor.preview)
+    Ok(Validated {
+        preview: cursor.preview,
+        region_words: cursor.region_words,
+    })
 }

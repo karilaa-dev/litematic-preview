@@ -132,11 +132,38 @@ pub struct Timings {
     pub hit: &'static str,
     pub adapter: String,
 }
-fn image_key(source: &[u8; 32], revision: &str, quality: Quality, size: u32) -> String {
+fn image_key_bytes(source: &[u8; 32], revision: &str, quality: Quality, size: u32) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(source);
-    hash.update(format!("{RENDER_VERSION}/{revision}/{quality:?}/{size}").as_bytes());
-    hash.finalize().to_hex().to_string()
+    hash.update(RENDER_VERSION.as_bytes());
+    hash.update(b"/");
+    hash.update(revision.as_bytes());
+    hash.update(match quality {
+        Quality::Fast => b"/Fast/",
+        Quality::Detailed => b"/Detailed/",
+    });
+    let mut buf = [0u8; 10];
+    let mut n = size;
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    hash.update(&buf[i..]);
+    *hash.finalize().as_bytes()
+}
+
+fn key_hex(key: &[u8; 32]) -> String {
+    blake3::Hash::from_bytes(*key).to_hex().to_string()
+}
+
+#[cfg(test)]
+fn image_key(source: &[u8; 32], revision: &str, quality: Quality, size: u32) -> String {
+    key_hex(&image_key_bytes(source, revision, quality, size))
 }
 
 struct Work {
@@ -156,7 +183,7 @@ impl Default for Work {
 pub struct Engine {
     gate: Gate,
     work: Mutex<Work>,
-    images: Mutex<Cache<String, Image>>,
+    images: Mutex<Cache<[u8; 32], Image>>,
     assets: Option<PathBuf>,
     disk: Option<PathBuf>,
     readonly_disk: Option<PathBuf>,
@@ -184,11 +211,15 @@ impl Engine {
             disk,
         }
     }
-    fn disk_image(&self, key: &str, size: u32) -> Option<Image> {
+    fn disk_image(&self, key: &[u8; 32], size: u32) -> Option<Image> {
+        if self.disk.is_none() && self.readonly_disk.is_none() {
+            return None;
+        }
+        let hex = key_hex(key);
         self.disk
             .iter()
             .chain(self.readonly_disk.iter())
-            .find_map(|dir| disk::read(dir, key, size))
+            .find_map(|dir| disk::read(dir, &hex, size))
     }
 
     pub fn global() -> &'static Self {
@@ -234,13 +265,20 @@ impl Engine {
                 revision = id;
             }
         }
-        let key = image_key(&source, &revision, quality, size);
+        let key = image_key_bytes(&source, &revision, quality, size);
         let mut times = Timings::default();
         // Prevhost and the thumbnail surrogate may be different processes.
         // Probe common icon sizes before queuing preview work behind a renderer.
         let sizes = [size, 256, 96, 128, 48, 64, 32, 512];
-        for &side in if quick { &sizes[..] } else { &sizes[..1] } {
-            let candidate = image_key(&source, &revision, quality, side);
+        for (idx, &side) in if quick { &sizes[..] } else { &sizes[..1] }
+            .iter()
+            .enumerate()
+        {
+            let candidate = if idx == 0 {
+                key
+            } else {
+                image_key_bytes(&source, &revision, quality, side)
+            };
             let memory = self.images.lock().unwrap().get(&candidate);
             let hit = if let Some(img) = memory {
                 Some((img, "memory image"))
@@ -383,9 +421,9 @@ impl Engine {
             self.images
                 .lock()
                 .unwrap()
-                .put(key.clone(), image.clone(), image.rgba.len());
+                .put(key, image.clone(), image.rgba.len());
             if let Some(dir) = &self.disk {
-                let _ = disk::write(dir, &key, &image);
+                let _ = disk::write(dir, &key_hex(&key), &image);
             }
         }
         times.total = start.elapsed();

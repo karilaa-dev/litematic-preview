@@ -11,7 +11,10 @@ use litematic_core::Scene;
 pub use mesh::Mesh;
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
 };
 
 /// Content identity for cache lookup before creating the device or loading models.
@@ -34,6 +37,7 @@ pub struct Image {
 pub struct Renderer {
     assets: Assets,
     gpu: Option<gpu::Gpu>,
+    pool: OnceLock<raster::WorkerPool>,
     adapter: String,
     gpu_failed: AtomicBool,
 }
@@ -47,7 +51,7 @@ impl Renderer {
             None => Assets::default_pack()?,
         };
         let gpu = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            pollster::block_on(gpu::Gpu::new(&assets))
+            pollster::block_on(gpu::Gpu::new_preferred(&assets))
         }))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("graphics backend initialization failed")));
         let adapter = gpu
@@ -57,6 +61,7 @@ impl Renderer {
         Ok(Self {
             assets,
             gpu: gpu.ok(),
+            pool: OnceLock::new(),
             adapter,
             gpu_failed: AtomicBool::new(false),
         })
@@ -88,14 +93,14 @@ impl Renderer {
         } else {
             1
         };
-        let samples = size * scale;
         let hardware = self
             .gpu
             .as_ref()
             .filter(|_| !self.gpu_failed.load(Ordering::Relaxed));
         let pixels = hardware.and_then(|gpu| {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.draw(mesh, samples)))
-            {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gpu.draw_resolved(mesh, size, scale)
+            })) {
                 Ok(Ok(pixels)) => Some(pixels),
                 _ => {
                     self.gpu_failed.store(true, Ordering::Relaxed);
@@ -107,40 +112,14 @@ impl Renderer {
             Some(pixels) => pixels,
             None => {
                 check(cancel)?;
-                raster::draw(mesh, &self.assets, samples, cancel)?
+                raster::draw_resolved(mesh, &self.assets, &self.pool, size, scale, cancel)?
             }
         };
         check(cancel)?;
-        // Both rasterizers blend in premultiplied space. Average before converting to straight alpha.
-        let mut out = vec![0u8; (size * size * 4) as usize];
-        for y in 0..size {
-            if y % 32 == 0 {
-                check(cancel)?
-            }
-            for x in 0..size {
-                let mut sum = [0u32; 4];
-                for dy in 0..scale {
-                    for dx in 0..scale {
-                        let start = (((y * scale + dy) * samples + x * scale + dx) * 4) as usize;
-                        for (s, b) in sum.iter_mut().zip(&rgba[start..start + 4]) {
-                            *s += u32::from(*b)
-                        }
-                    }
-                }
-                let o = &mut out[((y * size + x) * 4) as usize..][..4];
-                let a = sum[3];
-                if let Some(alpha) = std::num::NonZeroU32::new(a) {
-                    for i in 0..3 {
-                        o[i] = ((sum[i] * 255 + a / 2) / alpha).min(255) as u8
-                    }
-                    o[3] = ((a + scale * scale / 2) / (scale * scale)) as u8;
-                }
-            }
-        }
         Ok(Image {
             width: size,
             height: size,
-            rgba: out,
+            rgba,
         })
     }
 }

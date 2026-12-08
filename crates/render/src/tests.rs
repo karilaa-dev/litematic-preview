@@ -1,5 +1,5 @@
 use super::*;
-use litematic_core::{BlockState, Region};
+use litematic_core::{BlockState, Blocks, Region};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -25,7 +25,7 @@ fn line(names: &[&str]) -> Scene {
             name: "line".into(),
             min: [0; 3],
             size: [names.len() as u32, 1, 1],
-            blocks: (1..=names.len() as u32).collect(),
+            blocks: Blocks::U8((1..=names.len() as u8).collect()),
         }],
     }
 }
@@ -33,6 +33,7 @@ fn cpu(assets: Assets) -> Renderer {
     Renderer {
         assets,
         gpu: None,
+        pool: OnceLock::new(),
         adapter: "test CPU".into(),
         gpu_failed: AtomicBool::new(false),
     }
@@ -96,12 +97,12 @@ fn tapered_build_fills_and_centers_both_render_profiles() {
     // A broad foundation and a corner spire leave most upper corners empty.
     let base = &mut scene.regions[0];
     base.size = [19, 1, 19];
-    base.blocks = vec![1; 19 * 19];
+    base.blocks = Blocks::U8(vec![1; 19 * 19]);
     scene.regions.push(Region {
         name: "spire".into(),
         min: [18, 1, 18],
         size: [1, 31, 1],
-        blocks: vec![1; 31],
+        blocks: Blocks::U8(vec![1; 31]),
     });
     let renderer = cpu(Assets::fallback());
     let cancel = AtomicBool::new(false);
@@ -133,13 +134,13 @@ fn far_regions_and_a_later_air_override_do_not_fill_the_world_between_them() {
         name: "far".into(),
         min: [29_999_999; 3],
         size: [1; 3],
-        blocks: vec![1],
+        blocks: Blocks::U8(vec![1]),
     });
     s.regions.push(Region {
         name: "replace".into(),
         min: [0; 3],
         size: [1; 3],
-        blocks: vec![0],
+        blocks: Blocks::U8(vec![0]),
     });
     let r = cpu(Assets::fallback());
     let m = r.mesh(&s, Quality::Fast, &AtomicBool::new(false)).unwrap();
@@ -213,8 +214,9 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
     let mut padded = line(&["demo:demo", "minecraft:oak_stairs", "minecraft:glass"]);
     padded.palette = compact.palette.clone();
     padded.regions[0].size = [100, 50, 100];
-    padded.regions[0].blocks = vec![0; 500_000];
-    padded.regions[0].blocks[251_037..251_040].copy_from_slice(&[1, 2, 3]);
+    let mut padded_blocks = vec![0u8; 500_000];
+    padded_blocks[251_037..251_040].copy_from_slice(&[1, 2, 3]);
+    padded.regions[0].blocks = Blocks::U8(padded_blocks);
     for q in [Quality::Fast, Quality::Detailed] {
         let expected = r.mesh(&compact, q, &cancel).unwrap();
         let actual = r.mesh(&padded, q, &cancel).unwrap();
@@ -266,6 +268,7 @@ fn both_triangles_of_a_translucent_quad_cover_each_pixel_once() {
     let mesh = Mesh {
         vertices,
         indices: vec![0, 1, 2, 0, 2, 3],
+        solid_indices: 0,
         opaque_indices: 0,
     };
     let pixels = raster::draw(&mesh, &assets, 16, &AtomicBool::new(false)).unwrap();
@@ -280,14 +283,20 @@ fn both_triangles_of_a_translucent_quad_cover_each_pixel_once() {
 fn rotated_locked_top_face_uses_world_uvs_and_state_tints_are_specific() {
     use serde_json::json;
     let mut assets = Assets::fallback();
-    assets.index.models.insert("minecraft:block/wire".into(),json!({
+    assets.dynamic_index_mut().models.insert("minecraft:block/wire".into(),json!({
         "elements":[{"from":[0,0,0],"to":[16,2,16],"faces":{"up":{"texture":"minecraft:block/grey","tintindex":0}}}]
     }).to_string());
-    assets.index.tiles.insert("minecraft:block/grey".into(), 1);
+    assets
+        .dynamic_index_mut()
+        .tiles
+        .insert("minecraft:block/grey".into(), 1);
     let doc =
         json!({"variants":{"":{"model":"minecraft:block/wire","y":90,"uvlock":true}}}).to_string();
     for name in ["minecraft:redstone_wire", "somepack:thing"] {
-        assets.index.states.insert(name.into(), doc.clone());
+        assets
+            .dynamic_index_mut()
+            .states
+            .insert(name.into(), doc.clone());
     }
     for power in [0, 15] {
         let mut wire = state("minecraft:redstone_wire");
@@ -346,9 +355,5 @@ fn default_asset_revision_matches_the_loaded_atlas() {
     let assets = Assets::default_pack().unwrap();
     assert_eq!(assets.revision, DEFAULT_ASSET_REVISION);
     #[cfg(litematic_embedded_assets)]
-    assert!(
-        !assets.index.models.is_empty()
-            || !assets.index.tiles.is_empty()
-            || !assets.index.states.is_empty()
-    );
+    assert!(assets.has_entries());
 }

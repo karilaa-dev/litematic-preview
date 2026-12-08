@@ -1,8 +1,95 @@
 use crate::assets::{Alpha, Assets};
 use glam::{Mat3, Vec3};
 use litematic_core::BlockState;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+pub(crate) struct RawModel {
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub textures: BTreeMap<String, String>,
+    pub elements: Option<Vec<RawElement>>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RawElement {
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    pub rotation: Option<RawRotation>,
+    #[serde(default)]
+    pub faces: RawFaces,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RawRotation {
+    pub origin: [f64; 3],
+    pub axis: String,
+    pub angle: f64,
+    #[serde(default)]
+    pub rescale: bool,
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct RawFaces {
+    pub south: Option<RawFace>,
+    pub north: Option<RawFace>,
+    pub east: Option<RawFace>,
+    pub west: Option<RawFace>,
+    pub up: Option<RawFace>,
+    pub down: Option<RawFace>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RawFace {
+    pub texture: String,
+    pub uv: Option<[f64; 4]>,
+    #[serde(default)]
+    pub rotation: u64,
+    pub cullface: Option<String>,
+    pub tintindex: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct BlockStateDoc {
+    variants: Option<BTreeMap<String, VariantApply>>,
+    multipart: Option<Vec<MultipartPart>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VariantApply {
+    One(VariantItem),
+    Many(Vec<VariantItem>),
+}
+
+impl VariantApply {
+    fn first(&self) -> Option<&VariantItem> {
+        match self {
+            Self::One(item) => Some(item),
+            Self::Many(items) => items.first(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct VariantItem {
+    model: String,
+    #[serde(default)]
+    x: i64,
+    #[serde(default)]
+    y: i64,
+    #[serde(default)]
+    uvlock: bool,
+}
+
+#[derive(Deserialize)]
+struct MultipartPart {
+    when: Option<Value>,
+    apply: VariantApply,
+}
 
 #[derive(Clone)]
 pub(crate) struct Face {
@@ -13,11 +100,14 @@ pub(crate) struct Face {
     pub tile: u16,
     pub color: [u8; 4],
 }
+
 #[derive(Clone)]
 pub(crate) struct Model {
     pub faces: Vec<Face>,
     pub opaque_cube: bool,
+    pub within_unit_cube: bool,
 }
+
 const DIRS: [(&str, [i32; 3]); 6] = [
     ("south", [0, 0, 1]),
     ("north", [0, 0, -1]),
@@ -26,9 +116,11 @@ const DIRS: [(&str, [i32; 3]); 6] = [
     ("up", [0, 1, 0]),
     ("down", [0, -1, 0]),
 ];
+
 fn v(p: [i32; 3]) -> Vec3 {
     Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
 }
+
 fn corners(min: Vec3, max: Vec3, dir: usize) -> [Vec3; 4] {
     let [x, y, z] = min.to_array();
     let [a, b, c] = max.to_array();
@@ -42,6 +134,7 @@ fn corners(min: Vec3, max: Vec3, dir: usize) -> [Vec3; 4] {
     };
     p.map(Vec3::from_array)
 }
+
 fn implicit_uv(lo: Vec3, hi: Vec3, dir: usize) -> [f32; 4] {
     let [x, y, z] = lo.to_array();
     let [a, b, c] = hi.to_array();
@@ -54,9 +147,11 @@ fn implicit_uv(lo: Vec3, hi: Vec3, dir: usize) -> [f32; 4] {
         _ => [x, 16. - c, a, 16. - z],
     }
 }
+
 fn uv_rect([x, y, a, b]: [f32; 4]) -> [[f32; 2]; 4] {
     [[x, y], [x, b], [a, b], [a, y]]
 }
+
 pub(crate) fn namespace(s: &str) -> String {
     if s.contains(':') {
         s.to_owned()
@@ -64,6 +159,7 @@ pub(crate) fn namespace(s: &str) -> String {
         format!("minecraft:{s}")
     }
 }
+
 fn matches_condition(v: &Value, state: &BlockState, level: u8) -> bool {
     if level > 16 {
         return false;
@@ -86,18 +182,12 @@ fn matches_condition(v: &Value, state: &BlockState, level: u8) -> bool {
         })
     })
 }
-fn vector(v: &Value) -> Option<Vec3> {
-    let a = v.as_array()?;
-    if a.len() != 3 {
-        return None;
-    }
-    let p = Vec3::new(
-        a[0].as_f64()? as f32,
-        a[1].as_f64()? as f32,
-        a[2].as_f64()? as f32,
-    );
+
+fn check_vec3(a: [f64; 3]) -> Option<Vec3> {
+    let p = Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
     (p.is_finite() && p.abs().max_element() <= 1024.).then_some(p)
 }
+
 fn cube(lo: Vec3, hi: Vec3, color: [u8; 4], tile: u16, faces: &mut Vec<Face>) {
     for (i, (_, d)) in DIRS.iter().enumerate() {
         let points = corners(lo, hi, i);
@@ -115,6 +205,7 @@ fn cube(lo: Vec3, hi: Vec3, color: [u8; 4], tile: u16, faces: &mut Vec<Face>) {
         });
     }
 }
+
 fn tint(state: &BlockState) -> [u8; 4] {
     match state.name.as_str() {
         "minecraft:redstone_wire" => {
@@ -153,6 +244,7 @@ fn tint(state: &BlockState) -> [u8; 4] {
         _ => [255; 4],
     }
 }
+
 fn locked_uv(face: usize, turn: Mat3, uv: [f32; 2]) -> [f32; 2] {
     let basis = |i| {
         let p = corners(Vec3::ZERO, Vec3::ONE, i);
@@ -165,11 +257,31 @@ fn locked_uv(face: usize, turn: Mat3, uv: [f32; 2]) -> [f32; 2] {
     let offset = turn * (s * (uv[0] - 8.) + t * (uv[1] - 8.));
     [8. + offset.dot(world_s), 8. + offset.dot(world_t)]
 }
+
 impl Assets {
+    fn raw_model(&self, id: &str) -> Option<Arc<RawModel>> {
+        {
+            let cache = self.raw_models.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(id) {
+                return entry.clone();
+            }
+        }
+        let parsed = self
+            .model_json(id)
+            .and_then(|json| serde_json::from_str::<RawModel>(&json).ok())
+            .map(Arc::new);
+        let mut cache = self.raw_models.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < 4096 {
+            cache.insert(id.to_owned(), parsed.clone());
+        }
+        parsed
+    }
+
     fn resolve_resource(&self, state: &BlockState) -> Option<Model> {
-        let doc: Value = serde_json::from_str(self.index.states.get(&state.name)?).ok()?;
-        let mut instances = Vec::new();
-        if let Some(variants) = doc.get("variants").and_then(Value::as_object) {
+        let state_raw = self.state_json(&state.name)?;
+        let doc: BlockStateDoc = serde_json::from_str(&state_raw).ok()?;
+        let mut instances: Vec<&VariantItem> = Vec::new();
+        if let Some(variants) = &doc.variants {
             let (_, val) = variants.iter().find(|(k, _)| {
                 k.is_empty()
                     || k.split(',').all(|term| {
@@ -182,122 +294,118 @@ impl Assets {
                         })
                     })
             })?;
-            instances.push(val);
+            instances.push(val.first()?);
         }
-        if let Some(parts) = doc.get("multipart").and_then(Value::as_array) {
+        if let Some(parts) = &doc.multipart {
             for p in parts {
-                if p.get("when").is_none_or(|w| matches_condition(w, state, 0)) {
-                    instances.push(p.get("apply")?);
+                if p.when
+                    .as_ref()
+                    .is_none_or(|w| matches_condition(w, state, 0))
+                {
+                    instances.push(p.apply.first()?);
                 }
             }
         }
         let mut faces = Vec::new();
         let mut opaque_cube = false;
-        for inst in instances.iter().take(64) {
-            let item = inst.as_array().and_then(|a| a.first()).unwrap_or(inst);
-            let mut id = namespace(item.get("model")?.as_str()?);
-            if ["x", "y"]
-                .iter()
-                .any(|&axis| item[axis].as_i64().unwrap_or(0) % 90 != 0)
-            {
+        let mut within_unit_cube = true;
+        for item in instances.into_iter().take(64) {
+            if item.x % 90 != 0 || item.y % 90 != 0 {
                 return None;
             }
-            let angle = |k: &str| {
-                -(item[k].as_i64().unwrap_or(0) % 360) as f32 * std::f32::consts::PI / 180.
-            };
-            let turn = Mat3::from_rotation_y(angle("y")) * Mat3::from_rotation_x(angle("x"));
-            let mut textures = BTreeMap::new();
-            let mut elements = None;
+            let angle = |deg: i64| -(deg % 360) as f32 * std::f32::consts::PI / 180.;
+            let turn = Mat3::from_rotation_y(angle(item.y)) * Mat3::from_rotation_x(angle(item.x));
+            let mut id = namespace(&item.model);
+            let mut textures: BTreeMap<String, String> = BTreeMap::new();
+            let mut elements_owner: Option<Arc<RawModel>> = None;
             let mut parents = BTreeSet::new();
             loop {
                 if parents.len() >= 32 || !parents.insert(id.clone()) {
                     return None;
                 }
-                let mut model: Value = serde_json::from_str(self.index.models.get(&id)?).ok()?;
-                if let Some(map) = model["textures"].as_object() {
-                    for (k, val) in map {
-                        textures
-                            .entry(k.clone())
-                            .or_insert(val.as_str()?.to_owned());
-                    }
+                let model = self.raw_model(&id)?;
+                for (k, val) in &model.textures {
+                    textures.entry(k.clone()).or_insert_with(|| val.clone());
                 }
-                if elements.is_none() && model["elements"].is_array() {
-                    elements = Some(model["elements"].take())
+                if elements_owner.is_none() && model.elements.is_some() {
+                    elements_owner = Some(model.clone());
                 }
-                if let Some(p) = model["parent"].as_str() {
-                    id = namespace(p)
+                if let Some(p) = &model.parent {
+                    id = namespace(p);
                 } else {
                     break;
                 }
             }
-            let elements = elements?;
-            for el in elements.as_array()? {
-                let lo = vector(&el["from"])?;
-                let hi = vector(&el["to"])?;
+            let elements_owner = elements_owner?;
+            let elements = elements_owner.elements.as_ref()?;
+            for el in elements {
+                let lo = check_vec3(el.from)?;
+                let hi = check_vec3(el.to)?;
                 let mut origin = Vec3::ZERO;
                 let mut rotation = Mat3::IDENTITY;
                 let mut rescale = Vec3::ONE;
-                if let Some(r) = el.get("rotation") {
-                    origin = vector(&r["origin"])?;
-                    let a = (r["angle"].as_f64()? as f32).to_radians();
+                if let Some(r) = &el.rotation {
+                    origin = check_vec3(r.origin)?;
+                    let a = (r.angle as f32).to_radians();
                     if !a.is_finite() {
                         return None;
                     }
-                    rotation = match r["axis"].as_str()? {
+                    rotation = match r.axis.as_str() {
                         "x" => Mat3::from_rotation_x(a),
                         "y" => Mat3::from_rotation_y(a),
                         "z" => Mat3::from_rotation_z(a),
                         _ => return None,
                     };
-                    if r["rescale"].as_bool() == Some(true) {
+                    if r.rescale {
                         let k = a.cos().abs().recip();
                         if !k.is_finite() || k > 4. {
                             return None;
                         }
-                        rescale = match r["axis"].as_str()? {
+                        rescale = match r.axis.as_str() {
                             "x" => Vec3::new(1., k, k),
                             "y" => Vec3::new(k, 1., k),
                             _ => Vec3::new(k, k, 1.),
                         };
                     }
                 }
+                let face_opts = [
+                    &el.faces.south,
+                    &el.faces.north,
+                    &el.faces.east,
+                    &el.faces.west,
+                    &el.faces.up,
+                    &el.faces.down,
+                ];
                 let mut all_opaque = true;
-                for (i, (d, n)) in DIRS.iter().enumerate() {
-                    let Some(f) = el["faces"].get(*d) else {
+                for (i, ((_, n), f_opt)) in DIRS.iter().zip(face_opts).enumerate() {
+                    let Some(f) = f_opt else {
                         all_opaque = false;
                         continue;
                     };
                     if faces.len() >= 384 {
                         return None;
                     }
-                    let mut tex = f["texture"].as_str()?;
+                    let mut tex = f.texture.as_str();
                     for _ in 0..32 {
                         if let Some(key) = tex.strip_prefix('#') {
-                            tex = textures.get(key)?
+                            tex = textures.get(key)?.as_str();
                         } else {
                             break;
                         }
                     }
-                    let tile = self.index.tiles.get(&namespace(tex)).copied().unwrap_or(0);
+                    let tile = self.tile_id(&namespace(tex)).unwrap_or(0);
                     let color = if tile == 0 {
                         base_color(&state.name)
-                    } else if f
-                        .get("tintindex")
-                        .and_then(Value::as_i64)
-                        .is_some_and(|x| x >= 0)
-                    {
+                    } else if f.tintindex.is_some_and(|x| x >= 0) {
                         tint(state)
                     } else {
                         [255; 4]
                     };
-                    all_opaque &= self.alpha[usize::from(tile)] == Alpha::Solid && color[3] == 255;
-                    let rect = if let Some(a) = f["uv"].as_array() {
-                        if a.len() != 4 {
-                            return None;
-                        }
+                    all_opaque &= self.alpha_of(tile) == Alpha::Solid && color[3] == 255;
+                    let rect = if let Some(a) = f.uv {
                         let mut uv = [0.; 4];
                         for (dst, val) in uv.iter_mut().zip(a) {
-                            *dst = val.as_f64()? as f32;
+                            *dst = val as f32;
                             if !dst.is_finite() {
                                 return None;
                             }
@@ -307,8 +415,8 @@ impl Assets {
                         implicit_uv(lo, hi, i)
                     };
                     let mut uv = uv_rect(rect);
-                    uv.rotate_left(((f["rotation"].as_u64().unwrap_or(0) / 90) % 4) as usize);
-                    if item["uvlock"].as_bool() == Some(true) {
+                    uv.rotate_left(((f.rotation / 90) % 4) as usize);
+                    if item.uvlock {
                         uv = uv.map(|p| locked_uv(i, turn, p));
                     }
                     let points = corners(lo, hi, i).map(|p| {
@@ -316,8 +424,20 @@ impl Assets {
                             + Vec3::splat(8.))
                             / 16.
                     });
-                    let cull = f["cullface"]
-                        .as_str()
+                    for p in &points {
+                        if p.x < -1e-4
+                            || p.x > 1.0001
+                            || p.y < -1e-4
+                            || p.y > 1.0001
+                            || p.z < -1e-4
+                            || p.z > 1.0001
+                        {
+                            within_unit_cube = false;
+                        }
+                    }
+                    let cull = f
+                        .cullface
+                        .as_deref()
                         .and_then(|s| DIRS.iter().find(|d| d.0 == s))
                         .map(|(_, d)| (turn * v(*d)).round().as_ivec3().to_array());
                     faces.push(Face {
@@ -335,8 +455,13 @@ impl Assets {
                     && all_opaque;
             }
         }
-        (!faces.is_empty()).then_some(Model { faces, opaque_cube })
+        (!faces.is_empty()).then_some(Model {
+            faces,
+            opaque_cube,
+            within_unit_cube,
+        })
     }
+
     pub fn unit_cube(&self, state: &BlockState) -> Model {
         let mut faces = Vec::new();
         let color = base_color(&state.name);
@@ -344,14 +469,18 @@ impl Assets {
         Model {
             faces,
             opaque_cube: color[3] == 255,
+            within_unit_cube: true,
         }
     }
-    pub fn model(&self, state: &BlockState) -> std::sync::Arc<Model> {
-        let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = models.get(state) {
-            return m.clone();
+
+    pub fn model(&self, state: &BlockState) -> Arc<Model> {
+        {
+            let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = models.get(state) {
+                return m.clone();
+            }
         }
-        let model = std::sync::Arc::new(
+        let model = Arc::new(
             self.resolve_resource(state)
                 .unwrap_or_else(|| self.fallback_model(state)),
         );
@@ -363,20 +492,19 @@ impl Assets {
                 .sum::<usize>()
             < 8192
         {
+            let mut models = self.models.lock().unwrap_or_else(|e| e.into_inner());
             models.put(state.clone(), model.clone());
         }
         model
     }
+
     pub fn fallback_model(&self, state: &BlockState) -> Model {
         let name = state.name.split(':').next_back().unwrap_or(&state.name);
         let tile = self
-            .index
-            .tiles
-            .get(&format!(
+            .tile_id(&format!(
                 "{}:block/{name}",
                 state.name.split(':').next().unwrap_or("minecraft")
             ))
-            .copied()
             .unwrap_or(0);
         let color = if tile == 0 {
             base_color(name)
@@ -430,7 +558,7 @@ impl Assets {
             add([0.; 3], [1., 0.0625, 1.]);
         } else {
             add([0.; 3], [1.; 3]);
-            opaque_cube = color[3] == 255 && self.alpha[tile as usize] == Alpha::Solid;
+            opaque_cube = color[3] == 255 && self.alpha_of(tile) == Alpha::Solid;
         }
         if tile == 0 && name == "grass_block" {
             for f in &mut faces {
@@ -455,7 +583,11 @@ impl Assets {
                 }
             }
         }
-        Model { faces, opaque_cube }
+        Model {
+            faces,
+            opaque_cube,
+            within_unit_cube: true,
+        }
     }
 }
 

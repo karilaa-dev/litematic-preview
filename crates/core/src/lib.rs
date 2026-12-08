@@ -25,6 +25,42 @@ pub struct BlockState {
     pub properties: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocks {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+}
+
+impl Blocks {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U8(v) => v.len(),
+            Self::U16(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> u32 {
+        match self {
+            Self::U8(v) => u32::from(v[index]),
+            Self::U16(v) => u32::from(v[index]),
+        }
+    }
+
+    pub fn size_bytes(&self) -> usize {
+        match self {
+            Self::U8(v) => v.capacity(),
+            Self::U16(v) => v.capacity() * 2,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Region {
     pub name: String,
@@ -32,7 +68,7 @@ pub struct Region {
     pub min: [i32; 3],
     pub size: [u32; 3],
     /// Global palette indices. X varies first, then Z, then Y.
-    pub blocks: Vec<u32>,
+    pub blocks: Blocks,
 }
 
 impl Region {
@@ -46,7 +82,10 @@ impl Region {
             local[i] = d as usize;
         }
         let [x, y, z] = local;
-        Some(self.blocks[(y * self.size[2] as usize + z) * self.size[0] as usize + x])
+        Some(
+            self.blocks
+                .get((y * self.size[2] as usize + z) * self.size[0] as usize + x),
+        )
     }
 }
 
@@ -97,7 +136,7 @@ impl Scene {
             + self
                 .regions
                 .iter()
-                .map(|r| r.name.capacity() + r.blocks.capacity() * 4)
+                .map(|r| r.name.capacity() + r.blocks.size_bytes())
                 .sum::<usize>()
             + self
                 .palette
@@ -150,20 +189,50 @@ fn inflate(bytes: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>> {
         "compressed schematic exceeds 32 MiB"
     );
     check_cancel(cancel)?;
+    let hint = if bytes.len() >= 18 {
+        let isize_le = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
+        isize_le
+            .min(bytes.len().saturating_mul(64))
+            .min(MAX_EXPANDED_BYTES)
+    } else {
+        0
+    };
     let mut stream = GzDecoder::new(bytes);
-    let mut buf = [0u8; 32 * 1024];
-    let mut out = Vec::new();
+    let cap = if hint > 0 {
+        (hint + 1).min(MAX_EXPANDED_BYTES + 1)
+    } else {
+        32 * 1024
+    };
+    let mut out = Vec::with_capacity(cap);
+    let mut len = 0usize;
     loop {
         check_cancel(cancel)?;
-        let n = stream.read(&mut buf).context("invalid gzip stream")?;
+        let target = if len < hint {
+            (hint - len).min(64 * 1024)
+        } else {
+            let step = if len == hint && hint > 0 {
+                1
+            } else {
+                64 * 1024
+            };
+            (MAX_EXPANDED_BYTES + 1 - len).min(step)
+        };
+        let end = len + target;
+        if out.len() < end {
+            out.resize(end, 0);
+        }
+        let n = stream
+            .read(&mut out[len..end])
+            .context("invalid gzip stream")?;
         if n == 0 {
+            out.truncate(len);
             break;
         }
+        len += n;
         ensure!(
-            out.len() + n <= MAX_EXPANDED_BYTES,
+            len <= MAX_EXPANDED_BYTES,
             "expanded schematic exceeds 64 MiB"
         );
-        out.extend_from_slice(&buf[..n]);
     }
     ensure!(stream.into_inner().is_empty(), "trailing gzip data");
     Ok(out)
@@ -187,16 +256,12 @@ fn decode_preview(bytes: &[u8]) -> Option<Preview> {
     })
 }
 
-fn admitted(bytes: &[u8], cancel: &AtomicBool) -> Result<(Vec<u8>, Option<Preview>)> {
-    let nbt = inflate(bytes, cancel)?;
-    let preview = nbt::validate(&nbt, cancel)?.and_then(decode_preview);
-    check_cancel(cancel)?;
-    Ok((nbt, preview))
-}
-
 /// Extract the optional saved image without deserializing the voxel grid.
 pub fn embedded(bytes: &[u8], cancel: &AtomicBool) -> Result<Option<Preview>> {
-    Ok(admitted(bytes, cancel)?.1)
+    let nbt = inflate(bytes, cancel)?;
+    let validated = nbt::validate(&nbt, cancel)?;
+    check_cancel(cancel)?;
+    Ok(validated.preview.and_then(decode_preview))
 }
 
 #[derive(Debug)]
@@ -208,19 +273,29 @@ pub enum Quick {
 /// Obtain a saved image, or decode the scene for generated previews.
 /// The fallback reuses the same admitted, inflated NBT.
 pub fn parse_quick(bytes: &[u8], cancel: &AtomicBool) -> Result<Quick> {
-    let (nbt, preview) = admitted(bytes, cancel)?;
-    match preview {
+    let nbt = inflate(bytes, cancel)?;
+    let validated = nbt::validate(&nbt, cancel)?;
+    check_cancel(cancel)?;
+    match validated.preview.and_then(decode_preview) {
         Some(image) => Ok(Quick::Preview(image)),
-        None => decode_scene(&nbt, None, cancel).map(Quick::Scene),
+        None => decode_scene(&nbt, None, &validated.region_words, cancel).map(Quick::Scene),
     }
 }
 
 pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Scene> {
-    let (nbt, preview) = admitted(bytes, cancel)?;
-    decode_scene(&nbt, preview, cancel)
+    let nbt = inflate(bytes, cancel)?;
+    let validated = nbt::validate(&nbt, cancel)?;
+    check_cancel(cancel)?;
+    let preview = validated.preview.and_then(decode_preview);
+    decode_scene(&nbt, preview, &validated.region_words, cancel)
 }
 
-fn decode_scene(nbt: &[u8], preview: Option<Preview>, cancel: &AtomicBool) -> Result<Scene> {
+fn decode_scene(
+    nbt: &[u8],
+    preview: Option<Preview>,
+    region_words: &BTreeMap<&[u8], &[u8]>,
+    cancel: &AtomicBool,
+) -> Result<Scene> {
     let raw: Document =
         fastnbt::from_bytes_with_opts(nbt, fastnbt::DeOpts::new().max_seq_len(MAX_EXPANDED_BYTES))
             .context("invalid schematic fields")?;
@@ -282,8 +357,11 @@ fn decode_scene(nbt: &[u8], preview: Option<Preview>, cancel: &AtomicBool) -> Re
             local.push(id);
         }
         let width = (usize::BITS - (local_len - 1).leading_zeros()).max(2);
-        let blocks = unpack(r.block_states, volume, width, &local, cancel)
-            .with_context(|| format!("region {name}"))?;
+        let blocks = match region_words.get(name.as_bytes()) {
+            Some(&raw_words) => unpack_bytes(raw_words, volume, width, &local, cancel),
+            None => unpack(r.block_states, volume, width, &local, cancel),
+        }
+        .with_context(|| format!("region {name}"))?;
         regions.push(Region {
             name,
             min,
@@ -300,13 +378,268 @@ fn decode_scene(nbt: &[u8], preview: Option<Preview>, cancel: &AtomicBool) -> Re
     })
 }
 
+fn unpack_bytes(
+    raw_words: &[u8],
+    volume: usize,
+    width: u32,
+    local: &[u32],
+    cancel: &AtomicBool,
+) -> Result<Blocks> {
+    let expected = (volume * width as usize).div_ceil(64);
+    let words = raw_words.as_chunks::<8>().0;
+    ensure!(
+        raw_words.len().is_multiple_of(8) && words.len() == expected,
+        "packed word count does not match dimensions and palette"
+    );
+    let max_global = local.iter().copied().max().unwrap_or(0);
+    if max_global <= u8::MAX as u32 {
+        unpack_bytes_u8(words, volume, width, local, cancel).map(Blocks::U8)
+    } else {
+        unpack_bytes_u16(words, volume, width, local, cancel).map(Blocks::U16)
+    }
+}
+
+fn unpack_bytes_u8(
+    words: &[[u8; 8]],
+    volume: usize,
+    width: u32,
+    local: &[u32],
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    let mut blocks = vec![0u8; volume];
+    let zero_is_air = local[0] == 0;
+    match width {
+        2 => {
+            let mut lut = [0u8; 4];
+            for (i, &id) in local.iter().enumerate() {
+                lut[i] = id as u8;
+            }
+            let local_len = local.len();
+            let full_words = volume / 32;
+            let mut bad = false;
+            for (chunk_idx, (w_chunk, dst_chunk)) in words[..full_words]
+                .chunks(256)
+                .zip(blocks[..full_words * 32].chunks_mut(256 * 32))
+                .enumerate()
+            {
+                if chunk_idx > 0 {
+                    check_cancel(cancel)?;
+                }
+                for (raw_w, out) in w_chunk.iter().zip(dst_chunk.as_chunks_mut::<32>().0) {
+                    let mut v = u64::from_be_bytes(*raw_w);
+                    if zero_is_air && v == 0 {
+                        continue;
+                    }
+                    for slot in out {
+                        let idx = (v & 3) as usize;
+                        bad |= idx >= local_len;
+                        *slot = lut[idx];
+                        v >>= 2;
+                    }
+                }
+            }
+            if let Some(raw_w) = words.get(full_words) {
+                let mut v = u64::from_be_bytes(*raw_w);
+                for slot in &mut blocks[full_words * 32..] {
+                    let idx = (v & 3) as usize;
+                    bad |= idx >= local_len;
+                    *slot = lut[idx];
+                    v >>= 2;
+                }
+            }
+            ensure!(!bad, "block palette index out of range");
+        }
+        4 => {
+            let local_len = local.len();
+            let identity = local.iter().enumerate().all(|(i, &id)| id == i as u32);
+            let bias = (16 - local_len) as u64 * 0x0101_0101_0101_0101;
+            let mut invalid = 0u64;
+            let full_words = volume / 16;
+            if identity {
+                for (chunk_idx, (w_chunk, dst_chunk)) in words[..full_words]
+                    .chunks(1024)
+                    .zip(blocks[..full_words * 16].chunks_mut(1024 * 16))
+                    .enumerate()
+                {
+                    if chunk_idx > 0 {
+                        check_cancel(cancel)?;
+                    }
+                    for (raw_w, out) in w_chunk.iter().zip(dst_chunk.as_chunks_mut::<16>().0) {
+                        let v = u64::from_be_bytes(*raw_w);
+                        if v == 0 {
+                            continue;
+                        }
+                        let even = v & 0x0F0F_0F0F_0F0F_0F0F;
+                        let odd = (v >> 4) & 0x0F0F_0F0F_0F0F_0F0F;
+                        invalid |= ((even + bias) | (odd + bias)) & 0x1010_1010_1010_1010;
+                        let e = even.to_le_bytes();
+                        let o = odd.to_le_bytes();
+                        *out = [
+                            e[0], o[0], e[1], o[1], e[2], o[2], e[3], o[3], e[4], o[4], e[5], o[5],
+                            e[6], o[6], e[7], o[7],
+                        ];
+                    }
+                }
+            } else {
+                let mut lut = [0u8; 16];
+                for (i, &id) in local.iter().enumerate() {
+                    lut[i] = id as u8;
+                }
+                for (chunk_idx, (w_chunk, dst_chunk)) in words[..full_words]
+                    .chunks(1024)
+                    .zip(blocks[..full_words * 16].chunks_mut(1024 * 16))
+                    .enumerate()
+                {
+                    if chunk_idx > 0 {
+                        check_cancel(cancel)?;
+                    }
+                    for (raw_w, out) in w_chunk.iter().zip(dst_chunk.as_chunks_mut::<16>().0) {
+                        let v = u64::from_be_bytes(*raw_w);
+                        if zero_is_air && v == 0 {
+                            continue;
+                        }
+                        let even = v & 0x0F0F_0F0F_0F0F_0F0F;
+                        let odd = (v >> 4) & 0x0F0F_0F0F_0F0F_0F0F;
+                        invalid |= ((even + bias) | (odd + bias)) & 0x1010_1010_1010_1010;
+                        let e = even.to_le_bytes();
+                        let o = odd.to_le_bytes();
+                        *out = [
+                            lut[e[0] as usize],
+                            lut[o[0] as usize],
+                            lut[e[1] as usize],
+                            lut[o[1] as usize],
+                            lut[e[2] as usize],
+                            lut[o[2] as usize],
+                            lut[e[3] as usize],
+                            lut[o[3] as usize],
+                            lut[e[4] as usize],
+                            lut[o[4] as usize],
+                            lut[e[5] as usize],
+                            lut[o[5] as usize],
+                            lut[e[6] as usize],
+                            lut[o[6] as usize],
+                            lut[e[7] as usize],
+                            lut[o[7] as usize],
+                        ];
+                    }
+                }
+            }
+            if let Some(raw_w) = words.get(full_words) {
+                let mut v = u64::from_be_bytes(*raw_w);
+                for slot in &mut blocks[full_words * 16..] {
+                    let idx = (v & 0xF) as usize;
+                    ensure!(idx < local_len, "block palette index out of range");
+                    *slot = local[idx] as u8;
+                    v >>= 4;
+                }
+            }
+            ensure!(invalid == 0, "block palette index out of range");
+        }
+        8 => {
+            let mut lut = [0u8; 256];
+            for (i, &id) in local.iter().enumerate() {
+                lut[i] = id as u8;
+            }
+            let local_len = local.len();
+            let mut bad = false;
+            let full_words = volume / 8;
+            for (chunk_idx, (w_chunk, dst_chunk)) in words[..full_words]
+                .chunks(1024)
+                .zip(blocks[..full_words * 8].chunks_mut(1024 * 8))
+                .enumerate()
+            {
+                if chunk_idx > 0 {
+                    check_cancel(cancel)?;
+                }
+                for (raw_w, out) in w_chunk.iter().zip(dst_chunk.as_chunks_mut::<8>().0) {
+                    if zero_is_air && *raw_w == [0; 8] {
+                        continue;
+                    }
+                    for (j, slot) in out.iter_mut().enumerate() {
+                        let idx = raw_w[7 - j] as usize;
+                        bad |= idx >= local_len;
+                        *slot = lut[idx];
+                    }
+                }
+            }
+            if let Some(raw_w) = words.get(full_words) {
+                for (j, slot) in blocks[full_words * 8..].iter_mut().enumerate() {
+                    let idx = raw_w[7 - j] as usize;
+                    bad |= idx >= local_len;
+                    *slot = lut[idx];
+                }
+            }
+            ensure!(!bad, "block palette index out of range");
+        }
+        _ => {
+            let mask = (1u128 << width) - 1;
+            let mut word_iter = words.iter();
+            let mut bits = 0u128;
+            let mut available = 0u32;
+            for (chunk_idx, dst_chunk) in blocks.chunks_mut(8192).enumerate() {
+                if chunk_idx > 0 {
+                    check_cancel(cancel)?;
+                }
+                for slot in dst_chunk {
+                    if available < width {
+                        let w = u64::from_be_bytes(
+                            *word_iter.next().context("truncated block states")?,
+                        );
+                        bits |= (w as u128) << available;
+                        available += 64;
+                    }
+                    *slot = *local
+                        .get((bits & mask) as usize)
+                        .context("block palette index out of range")?
+                        as u8;
+                    bits >>= width;
+                    available -= width;
+                }
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+fn unpack_bytes_u16(
+    words: &[[u8; 8]],
+    volume: usize,
+    width: u32,
+    local: &[u32],
+    cancel: &AtomicBool,
+) -> Result<Vec<u16>> {
+    let mut blocks = vec![0u16; volume];
+    let mask = (1u128 << width) - 1;
+    let mut word_iter = words.iter();
+    let mut bits = 0u128;
+    let mut available = 0u32;
+    for (chunk_idx, dst_chunk) in blocks.chunks_mut(8192).enumerate() {
+        if chunk_idx > 0 {
+            check_cancel(cancel)?;
+        }
+        for slot in dst_chunk {
+            if available < width {
+                let w = u64::from_be_bytes(*word_iter.next().context("truncated block states")?);
+                bits |= (w as u128) << available;
+                available += 64;
+            }
+            *slot = *local
+                .get((bits & mask) as usize)
+                .context("block palette index out of range")? as u16;
+            bits >>= width;
+            available -= width;
+        }
+    }
+    Ok(blocks)
+}
+
 fn unpack(
     words: LongArray<'_>,
     volume: usize,
     width: u32,
     local: &[u32],
     cancel: &AtomicBool,
-) -> Result<Vec<u32>> {
+) -> Result<Blocks> {
     // Validate the backing length before allocating from claimed dimensions.
     let expected = (volume * width as usize).div_ceil(64);
     ensure!(
@@ -317,23 +650,46 @@ fn unpack(
     let mask = (1u128 << width) - 1;
     let mut bits = 0u128;
     let mut available = 0;
-    let mut blocks = Vec::with_capacity(volume);
-    for i in 0..volume {
-        if i.is_multiple_of(8192) {
-            check_cancel(cancel)?;
+    let max_global = local.iter().copied().max().unwrap_or(0);
+    if max_global <= u8::MAX as u32 {
+        let mut blocks = Vec::with_capacity(volume);
+        for i in 0..volume {
+            if i.is_multiple_of(8192) {
+                check_cancel(cancel)?;
+            }
+            if available < width {
+                let word = words.next().context("truncated block states")? as u64;
+                bits |= (word as u128) << available;
+                available += 64;
+            }
+            blocks.push(
+                *local
+                    .get((bits & mask) as usize)
+                    .context("block palette index out of range")? as u8,
+            );
+            bits >>= width;
+            available -= width;
         }
-        if available < width {
-            let word = words.next().context("truncated block states")? as u64;
-            bits |= (word as u128) << available;
-            available += 64;
+        Ok(Blocks::U8(blocks))
+    } else {
+        let mut blocks = Vec::with_capacity(volume);
+        for i in 0..volume {
+            if i.is_multiple_of(8192) {
+                check_cancel(cancel)?;
+            }
+            if available < width {
+                let word = words.next().context("truncated block states")? as u64;
+                bits |= (word as u128) << available;
+                available += 64;
+            }
+            blocks.push(
+                *local
+                    .get((bits & mask) as usize)
+                    .context("block palette index out of range")? as u16,
+            );
+            bits >>= width;
+            available -= width;
         }
-        blocks.push(
-            *local
-                .get((bits & mask) as usize)
-                .context("block palette index out of range")?,
-        );
-        bits >>= width;
-        available -= width;
+        Ok(Blocks::U16(blocks))
     }
-    Ok(blocks)
 }

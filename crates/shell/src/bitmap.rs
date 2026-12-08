@@ -30,17 +30,36 @@ fn dimensions(image: &Image) -> Result<(i32, i32)> {
 // Explorer expects premultiplied BGRA. The preview uses SRCCOPY after compositing
 // onto the host's window background. Both DIBs retain the input's top-down rows.
 fn convert(src: &[u8], dst: &mut [u8], background: [u8; 3]) {
+    let bg = [
+        u32::from(background[0]),
+        u32::from(background[1]),
+        u32::from(background[2]),
+    ];
     for (r, w) in src
         .as_chunks::<4>()
         .0
         .iter()
         .zip(dst.as_chunks_mut::<4>().0)
     {
-        let a = r[3] as u32;
-        for i in 0..3 {
-            w[i] = ((r[2 - i] as u32 * a + background[i] as u32 * (255 - a) + 127) / 255) as u8;
+        let a = u32::from(r[3]);
+        if a == 255 {
+            w[0] = r[2];
+            w[1] = r[1];
+            w[2] = r[0];
+            w[3] = 255;
+        } else if a == 0 {
+            w[0] = background[0];
+            w[1] = background[1];
+            w[2] = background[2];
+            w[3] = 0;
+        } else {
+            let inv = 255 - a;
+            for i in 0..3 {
+                let v = u32::from(r[2 - i]) * a + bg[i] * inv + 128;
+                w[i] = ((v + (v >> 8)) >> 8) as u8;
+            }
+            w[3] = r[3];
         }
-        w[3] = r[3];
     }
 }
 

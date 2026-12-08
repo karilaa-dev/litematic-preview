@@ -105,7 +105,7 @@ fn optional_argb_square_or_generated_fallback() {
         fields(&mut doc).insert("Metadata".into(), invalid);
         let s = parse(&emit(&doc), &RUN).unwrap();
         assert!(s.preview.is_none());
-        assert_eq!(s.regions[0].blocks[0], 1);
+        assert_eq!(s.regions[0].blocks.get(0), 1);
     }
 }
 
