@@ -242,6 +242,9 @@ mod smoke {
             std::thread::sleep(Duration::from_millis(10));
         }
         FreeLibrary(module)?;
+        // Give asynchronous backend teardown a chance to fault while this
+        // surrogate-like host is still alive and the DLL has been unloaded.
+        std::thread::sleep(Duration::from_millis(200));
         CoUninitialize();
         println!("Quick and detailed paints, resize, rapid unload, host destruction and DLL unload passed");
         Ok(())

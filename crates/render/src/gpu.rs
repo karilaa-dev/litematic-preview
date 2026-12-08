@@ -15,7 +15,14 @@ pub(crate) struct Gpu {
 const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 impl Gpu {
     pub async fn new(assets: &Assets) -> Result<Self> {
-        let instance = w::Instance::new(&Default::default());
+        // wgpu-hal 24's WGL backend creates a detached hidden-window thread
+        // and registers a global class using its module's window procedure.
+        // Neither can safely outlive an unloadable Explorer extension.
+        let instance = w::Instance::new(&w::InstanceDescriptor {
+            #[cfg(windows)]
+            backends: w::Backends::DX12 | w::Backends::VULKAN,
+            ..Default::default()
+        });
         let adapter = instance
             .request_adapter(&w::RequestAdapterOptions {
                 power_preference: w::PowerPreference::LowPower,
