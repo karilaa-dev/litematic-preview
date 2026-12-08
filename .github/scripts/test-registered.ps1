@@ -51,5 +51,12 @@ try {
     if ($proc.ExitCode -ne 0) { throw "Standard-user test exited with $($proc.ExitCode)" }
 } finally {
     if ($user) { Remove-LocalUser -SID $user.SID }
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    if (Test-Path -LiteralPath $stage) {
+        # Windows can keep the unregistered DLL mapped in the Shell surrogate.
+        # The hosted VM owns the remaining lifetime of this unique staging dir.
+        try { Remove-Item -LiteralPath $stage -Recurse -Force }
+        catch [UnauthorizedAccessException], [IO.IOException] {
+            Write-Warning "Staging cleanup deferred to runner disposal: $($_.Exception.Message)"
+        }
+    }
 }
