@@ -4,9 +4,8 @@ mod nbt;
 use anyhow::{ensure, Context, Result};
 use fastnbt::borrow::LongArray;
 use flate2::bufread::GzDecoder;
-use indexmap::IndexSet;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -304,7 +303,8 @@ fn decode_scene(
         name: "minecraft:air".into(),
         properties: BTreeMap::new(),
     };
-    let mut states = IndexSet::from([air]);
+    let mut palette = vec![air.clone()];
+    let mut state_ids = HashMap::from([(air, 0u32)]);
     let mut regions = Vec::with_capacity(raw.regions.len());
     let mut cells = 0;
     for (name, r) in raw.regions {
@@ -349,10 +349,15 @@ fn decode_scene(
                 "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
             ) {
                 0
+            } else if let Some(&id) = state_ids.get(&state) {
+                id
             } else {
-                let (index, _) = states.insert_full(state);
+                let index = palette.len();
                 ensure!(index < MAX_STATES, "too many distinct block states");
-                index as u32
+                let id = index as u32;
+                state_ids.insert(state.clone(), id);
+                palette.push(state);
+                id
             };
             local.push(id);
         }
@@ -372,7 +377,7 @@ fn decode_scene(
     Ok(Scene {
         version: raw.version,
         data_version: raw.minecraft_data_version,
-        palette: states.into_iter().collect(),
+        palette,
         regions,
         preview,
     })
@@ -395,7 +400,15 @@ fn unpack_bytes(
     if max_global <= u8::MAX as u32 {
         unpack_bytes_u8(words, volume, width, local, cancel).map(Blocks::U8)
     } else {
-        unpack_bytes_u16(words, volume, width, local, cancel).map(Blocks::U16)
+        unpack_stream(
+            words.iter().map(|w| u64::from_be_bytes(*w)),
+            volume,
+            width,
+            local,
+            cancel,
+            |id| id as u16,
+        )
+        .map(Blocks::U16)
     }
 }
 
@@ -572,45 +585,29 @@ fn unpack_bytes_u8(
             ensure!(!bad, "block palette index out of range");
         }
         _ => {
-            let mask = (1u128 << width) - 1;
-            let mut word_iter = words.iter();
-            let mut bits = 0u128;
-            let mut available = 0u32;
-            for (chunk_idx, dst_chunk) in blocks.chunks_mut(8192).enumerate() {
-                if chunk_idx > 0 {
-                    check_cancel(cancel)?;
-                }
-                for slot in dst_chunk {
-                    if available < width {
-                        let w = u64::from_be_bytes(
-                            *word_iter.next().context("truncated block states")?,
-                        );
-                        bits |= (w as u128) << available;
-                        available += 64;
-                    }
-                    *slot = *local
-                        .get((bits & mask) as usize)
-                        .context("block palette index out of range")?
-                        as u8;
-                    bits >>= width;
-                    available -= width;
-                }
-            }
+            return unpack_stream(
+                words.iter().map(|w| u64::from_be_bytes(*w)),
+                volume,
+                width,
+                local,
+                cancel,
+                |id| id as u8,
+            );
         }
     }
     Ok(blocks)
 }
 
-fn unpack_bytes_u16(
-    words: &[[u8; 8]],
+fn unpack_stream<T: Copy + Default>(
+    mut words: impl Iterator<Item = u64>,
     volume: usize,
     width: u32,
     local: &[u32],
     cancel: &AtomicBool,
-) -> Result<Vec<u16>> {
-    let mut blocks = vec![0u16; volume];
+    cast: impl Fn(u32) -> T,
+) -> Result<Vec<T>> {
+    let mut blocks = vec![T::default(); volume];
     let mask = (1u128 << width) - 1;
-    let mut word_iter = words.iter();
     let mut bits = 0u128;
     let mut available = 0u32;
     for (chunk_idx, dst_chunk) in blocks.chunks_mut(8192).enumerate() {
@@ -619,13 +616,14 @@ fn unpack_bytes_u16(
         }
         for slot in dst_chunk {
             if available < width {
-                let w = u64::from_be_bytes(*word_iter.next().context("truncated block states")?);
+                let w = words.next().context("truncated block states")?;
                 bits |= (w as u128) << available;
                 available += 64;
             }
-            *slot = *local
+            let id = *local
                 .get((bits & mask) as usize)
-                .context("block palette index out of range")? as u16;
+                .context("block palette index out of range")?;
+            *slot = cast(id);
             bits >>= width;
             available -= width;
         }
@@ -646,50 +644,11 @@ fn unpack(
         words.iter().count() == expected,
         "packed word count does not match dimensions and palette"
     );
-    let mut words = words.iter();
-    let mask = (1u128 << width) - 1;
-    let mut bits = 0u128;
-    let mut available = 0;
     let max_global = local.iter().copied().max().unwrap_or(0);
+    let iter = words.iter().map(|w| w as u64);
     if max_global <= u8::MAX as u32 {
-        let mut blocks = Vec::with_capacity(volume);
-        for i in 0..volume {
-            if i.is_multiple_of(8192) {
-                check_cancel(cancel)?;
-            }
-            if available < width {
-                let word = words.next().context("truncated block states")? as u64;
-                bits |= (word as u128) << available;
-                available += 64;
-            }
-            blocks.push(
-                *local
-                    .get((bits & mask) as usize)
-                    .context("block palette index out of range")? as u8,
-            );
-            bits >>= width;
-            available -= width;
-        }
-        Ok(Blocks::U8(blocks))
+        unpack_stream(iter, volume, width, local, cancel, |id| id as u8).map(Blocks::U8)
     } else {
-        let mut blocks = Vec::with_capacity(volume);
-        for i in 0..volume {
-            if i.is_multiple_of(8192) {
-                check_cancel(cancel)?;
-            }
-            if available < width {
-                let word = words.next().context("truncated block states")? as u64;
-                bits |= (word as u128) << available;
-                available += 64;
-            }
-            blocks.push(
-                *local
-                    .get((bits & mask) as usize)
-                    .context("block palette index out of range")? as u16,
-            );
-            bits >>= width;
-            available -= width;
-        }
-        Ok(Blocks::U16(blocks))
+        unpack_stream(iter, volume, width, local, cancel, |id| id as u16).map(Blocks::U16)
     }
 }

@@ -193,6 +193,19 @@ struct ColorGrad {
     da_dy: f32,
 }
 
+struct Plane {
+    z_0: f32,
+    dz_dx: f32,
+    dz_dy: f32,
+    u_0: f32,
+    du_dx: f32,
+    du_dy: f32,
+    v_0: f32,
+    dv_dx: f32,
+    dv_dy: f32,
+    grad: Option<ColorGrad>,
+}
+
 #[derive(Clone, Copy)]
 struct PrimSetup {
     min_x: u16,
@@ -218,49 +231,63 @@ struct PrimSetup {
     flags: u8,
 }
 
+struct BinCtx<'a> {
+    vertices: &'a [Vertex],
+    half: f32,
+    samples: f32,
+    tex_w: f32,
+    tex_h: f32,
+    tile_s: usize,
+    tiles_x: usize,
+}
+
+struct TileTarget<'a> {
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    color: &'a mut [u32],
+    depth: &'a mut [f32],
+    tex: &'a [u8],
+    tex_h_m1: usize,
+    use_avx2: bool,
+}
+
+struct SpanSlab {
+    y_start: f32,
+    y_end: f32,
+    xl_base: f32,
+    yl_anchor: f32,
+    xl_slope: f32,
+    xr_base: f32,
+    yr_anchor: f32,
+    xr_slope: f32,
+}
+
 #[inline(always)]
 fn div255_round(v: u32) -> u8 {
     ((v + 128 + ((v + 128) >> 8)) >> 8) as u8
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[inline]
 fn build_plane(
-    v0: &Vertex,
-    v1: &Vertex,
-    v2: &Vertex,
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    cx: f32,
-    cy: f32,
-    min_x: f32,
-    min_y: f32,
+    verts: [&Vertex; 3],
+    xy: [[f32; 2]; 3],
+    origin_xy: [f32; 2],
     inv_area: f32,
-    tex_w: f32,
-    tex_h: f32,
+    tex_size: [f32; 2],
     is_flat: bool,
-) -> (
-    f32,
-    f32,
-    f32,
-    f32,
-    f32,
-    f32,
-    f32,
-    f32,
-    f32,
-    Option<ColorGrad>,
-) {
+) -> Plane {
+    let [[ax, ay], [bx, by], [cx, cy]] = xy;
+    let [v0, v1, v2] = verts;
     let de1_dx = (cy - ay) * inv_area;
     let de1_dy = (ax - cx) * inv_area;
     let de2_dx = (ay - by) * inv_area;
     let de2_dy = (bx - ax) * inv_area;
 
-    let ox = (min_x + 0.5) - ax;
-    let oy = (min_y + 0.5) - ay;
-    let interp_plane = |f0: f32, f1: f32, f2: f32| -> (f32, f32, f32) {
+    let ox = (origin_xy[0] + 0.5) - ax;
+    let oy = (origin_xy[1] + 0.5) - ay;
+    let interp = |f0: f32, f1: f32, f2: f32| -> (f32, f32, f32) {
         let df1 = f1 - f0;
         let df2 = f2 - f0;
         let df_dx = de1_dx * df1 + de2_dx * df2;
@@ -268,29 +295,37 @@ fn build_plane(
         (f0 + df_dx * ox + df_dy * oy, df_dx, df_dy)
     };
 
-    let (z_0, dz_dx, dz_dy) = interp_plane(v0.p[2], v1.p[2], v2.p[2]);
-    let (u_0, du_dx, du_dy) = interp_plane(v0.uv[0] * tex_w, v1.uv[0] * tex_w, v2.uv[0] * tex_w);
-    let (v_0, dv_dx, dv_dy) = interp_plane(v0.uv[1] * tex_h, v1.uv[1] * tex_h, v2.uv[1] * tex_h);
+    let (z_0, dz_dx, dz_dy) = interp(v0.p[2], v1.p[2], v2.p[2]);
+    let (u_0, du_dx, du_dy) = interp(
+        v0.uv[0] * tex_size[0],
+        v1.uv[0] * tex_size[0],
+        v2.uv[0] * tex_size[0],
+    );
+    let (v_0, dv_dx, dv_dy) = interp(
+        v0.uv[1] * tex_size[1],
+        v1.uv[1] * tex_size[1],
+        v2.uv[1] * tex_size[1],
+    );
 
     let grad = if is_flat {
         None
     } else {
-        let (r_0, dr_dx, dr_dy) = interp_plane(
+        let (r_0, dr_dx, dr_dy) = interp(
             f32::from(v0.color[0]),
             f32::from(v1.color[0]),
             f32::from(v2.color[0]),
         );
-        let (g_0, dg_dx, dg_dy) = interp_plane(
+        let (g_0, dg_dx, dg_dy) = interp(
             f32::from(v0.color[1]),
             f32::from(v1.color[1]),
             f32::from(v2.color[1]),
         );
-        let (b_0, db_dx, db_dy) = interp_plane(
+        let (b_0, db_dx, db_dy) = interp(
             f32::from(v0.color[2]),
             f32::from(v1.color[2]),
             f32::from(v2.color[2]),
         );
-        let (a_0, da_dx, da_dy) = interp_plane(
+        let (a_0, da_dx, da_dy) = interp(
             f32::from(v0.color[3]),
             f32::from(v1.color[3]),
             f32::from(v2.color[3]),
@@ -311,34 +346,66 @@ fn build_plane(
         })
     };
 
+    Plane {
+        z_0,
+        dz_dx,
+        dz_dy,
+        u_0,
+        du_dx,
+        du_dy,
+        v_0,
+        dv_dx,
+        dv_dy,
+        grad,
+    }
+}
+
+fn make_prim(
+    bounds: [f32; 4],
+    pts: [[f32; 2]; 4],
+    plane: Plane,
+    flat_color: [u8; 4],
+    flags: u8,
+) -> (PrimSetup, Option<ColorGrad>) {
     (
-        z_0, dz_dx, dz_dy, u_0, du_dx, du_dy, v_0, dv_dx, dv_dy, grad,
+        PrimSetup {
+            min_x: bounds[0] as u16,
+            min_y: bounds[1] as u16,
+            max_x: bounds[2] as u16,
+            max_y: bounds[3] as u16,
+            pts,
+            z_0: plane.z_0,
+            dz_dx: plane.dz_dx,
+            dz_dy: plane.dz_dy,
+            u_0: plane.u_0,
+            du_dx: plane.du_dx,
+            du_dy: plane.du_dy,
+            v_0: plane.v_0,
+            dv_dx: plane.dv_dx,
+            dv_dy: plane.dv_dy,
+            flat_color,
+            grad_idx: u32::MAX,
+            flags,
+        },
+        plane.grad,
     )
 }
 
 /// Try to set up a parallelogram quad `[v0, v1, v2, v3]` as a single primitive.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn try_build_quad(
-    v0: &Vertex,
-    v1: &Vertex,
-    v2: &Vertex,
-    v3: &Vertex,
-    half: f32,
-    samples: u32,
-    tex_w: f32,
-    tex_h: f32,
+    verts: [&Vertex; 4],
+    ctx: &BinCtx<'_>,
     layer: u8,
 ) -> Option<(PrimSetup, Option<ColorGrad>)> {
-    // Check parallelogram geometry & linear attribute coplanarity.
-    let ax = (v0.p[0] + 1.0) * half;
-    let ay = (1.0 - v0.p[1]) * half;
-    let bx = (v1.p[0] + 1.0) * half;
-    let by = (1.0 - v1.p[1]) * half;
-    let cx = (v2.p[0] + 1.0) * half;
-    let cy = (1.0 - v2.p[1]) * half;
-    let dx = (v3.p[0] + 1.0) * half;
-    let dy = (1.0 - v3.p[1]) * half;
+    let [v0, v1, v2, v3] = verts;
+    let ax = (v0.p[0] + 1.0) * ctx.half;
+    let ay = (1.0 - v0.p[1]) * ctx.half;
+    let bx = (v1.p[0] + 1.0) * ctx.half;
+    let by = (1.0 - v1.p[1]) * ctx.half;
+    let cx = (v2.p[0] + 1.0) * ctx.half;
+    let cy = (1.0 - v2.p[1]) * ctx.half;
+    let dx = (v3.p[0] + 1.0) * ctx.half;
+    let dy = (1.0 - v3.p[1]) * ctx.half;
 
     if (ax + cx - bx - dx).abs() > 1e-3 || (ay + cy - by - dy).abs() > 1e-3 {
         return None;
@@ -362,31 +429,21 @@ fn try_build_quad(
         return None;
     }
 
-    let max_f = samples as f32;
     let min_x = ax.min(bx).min(cx).min(dx).floor().max(0.0);
     let min_y = ay.min(by).min(cy).min(dy).floor().max(0.0);
-    let max_x = ax.max(bx).max(cx).max(dx).ceil().min(max_f);
-    let max_y = ay.max(by).max(cy).max(dy).ceil().min(max_f);
+    let max_x = ax.max(bx).max(cx).max(dx).ceil().min(ctx.samples);
+    let max_y = ay.max(by).max(cy).max(dy).ceil().min(ctx.samples);
     if min_x >= max_x || min_y >= max_y {
         return None;
     }
 
     let is_flat = v0.color == v1.color && v0.color == v2.color;
-    let (z_0, dz_dx, dz_dy, u_0, du_dx, du_dy, v_0, dv_dx, dv_dy, grad) = build_plane(
-        v0,
-        v1,
-        v2,
-        ax,
-        ay,
-        bx,
-        by,
-        cx,
-        cy,
-        min_x,
-        min_y,
+    let plane = build_plane(
+        [v0, v1, v2],
+        [[ax, ay], [bx, by], [cx, cy]],
+        [min_x, min_y],
         area.recip(),
-        tex_w,
-        tex_h,
+        [ctx.tex_w, ctx.tex_h],
         is_flat,
     );
 
@@ -405,79 +462,48 @@ fn try_build_quad(
     }
     pts.rotate_left(top);
 
-    Some((
-        PrimSetup {
-            min_x: min_x as u16,
-            min_y: min_y as u16,
-            max_x: max_x as u16,
-            max_y: max_y as u16,
-            pts,
-            z_0,
-            dz_dx,
-            dz_dy,
-            u_0,
-            du_dx,
-            du_dy,
-            v_0,
-            dv_dx,
-            dv_dy,
-            flat_color: v0.color,
-            grad_idx: u32::MAX,
-            flags: layer | 4,
-        },
-        grad,
+    Some(make_prim(
+        [min_x, min_y, max_x, max_y],
+        pts,
+        plane,
+        v0.color,
+        layer | 4,
     ))
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn build_tri(
-    v0: &Vertex,
-    v1: &Vertex,
-    v2: &Vertex,
-    half: f32,
-    samples: u32,
-    tex_w: f32,
-    tex_h: f32,
+    verts: [&Vertex; 3],
+    ctx: &BinCtx<'_>,
     layer: u8,
 ) -> Option<(PrimSetup, Option<ColorGrad>)> {
-    let ax = (v0.p[0] + 1.0) * half;
-    let ay = (1.0 - v0.p[1]) * half;
-    let bx = (v1.p[0] + 1.0) * half;
-    let by = (1.0 - v1.p[1]) * half;
-    let cx = (v2.p[0] + 1.0) * half;
-    let cy = (1.0 - v2.p[1]) * half;
+    let [v0, v1, v2] = verts;
+    let ax = (v0.p[0] + 1.0) * ctx.half;
+    let ay = (1.0 - v0.p[1]) * ctx.half;
+    let bx = (v1.p[0] + 1.0) * ctx.half;
+    let by = (1.0 - v1.p[1]) * ctx.half;
+    let cx = (v2.p[0] + 1.0) * ctx.half;
+    let cy = (1.0 - v2.p[1]) * ctx.half;
 
     let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
     if area.abs() < 1e-7 {
         return None;
     }
 
-    let max_f = samples as f32;
     let min_x = ax.min(bx).min(cx).floor().max(0.0);
     let min_y = ay.min(by).min(cy).floor().max(0.0);
-    let max_x = ax.max(bx).max(cx).ceil().min(max_f);
-    let max_y = ay.max(by).max(cy).ceil().min(max_f);
+    let max_x = ax.max(bx).max(cx).ceil().min(ctx.samples);
+    let max_y = ay.max(by).max(cy).ceil().min(ctx.samples);
     if min_x >= max_x || min_y >= max_y {
         return None;
     }
 
     let is_flat = v0.color == v1.color && v0.color == v2.color;
-    let (z_0, dz_dx, dz_dy, u_0, du_dx, du_dy, v_0, dv_dx, dv_dy, grad) = build_plane(
-        v0,
-        v1,
-        v2,
-        ax,
-        ay,
-        bx,
-        by,
-        cx,
-        cy,
-        min_x,
-        min_y,
+    let plane = build_plane(
+        verts,
+        [[ax, ay], [bx, by], [cx, cy]],
+        [min_x, min_y],
         area.recip(),
-        tex_w,
-        tex_h,
+        [ctx.tex_w, ctx.tex_h],
         is_flat,
     );
 
@@ -497,33 +523,56 @@ fn build_tri(
         return None;
     }
 
-    Some((
-        PrimSetup {
-            min_x: min_x as u16,
-            min_y: min_y as u16,
-            max_x: max_x as u16,
-            max_y: max_y as u16,
-            pts: [p0, p1, p2, [0.0, 0.0]],
-            z_0,
-            dz_dx,
-            dz_dy,
-            u_0,
-            du_dx,
-            du_dy,
-            v_0,
-            dv_dx,
-            dv_dy,
-            flat_color: v0.color,
-            grad_idx: u32::MAX,
-            flags: layer,
-        },
-        grad,
+    Some(make_prim(
+        [min_x, min_y, max_x, max_y],
+        [p0, p1, p2, [0.0, 0.0]],
+        plane,
+        v0.color,
+        layer,
     ))
 }
 
 // ---------------------------------------------------------------------------
 // AVX2 no-gather solid & contact-shadowed span fillers
 // ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load_tex8(tex_u32_ptr: *const i32, idx_arr: [i32; 8]) -> std::arch::x86_64::__m256i {
+    let load = |idx: i32| std::ptr::read_unaligned(tex_u32_ptr.add(idx as usize));
+    std::arch::x86_64::_mm256_setr_epi32(
+        load(idx_arr[0]),
+        load(idx_arr[1]),
+        load(idx_arr[2]),
+        load(idx_arr[3]),
+        load(idx_arr[4]),
+        load(idx_arr[5]),
+        load(idx_arr[6]),
+        load(idx_arr[7]),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn mul_div255_opaque(
+    tex: std::arch::x86_64::__m256i,
+    clo: std::arch::x86_64::__m256i,
+    chi: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let c128 = _mm256_set1_epi16(128);
+    let alpha_ff = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
+    let lo = _mm256_unpacklo_epi8(tex, zero);
+    let hi = _mm256_unpackhi_epi8(tex, zero);
+    let lo_p = _mm256_add_epi16(_mm256_mullo_epi16(lo, clo), c128);
+    let lo_r = _mm256_srli_epi16::<8>(_mm256_add_epi16(lo_p, _mm256_srli_epi16::<8>(lo_p)));
+    let hi_p = _mm256_add_epi16(_mm256_mullo_epi16(hi, chi), c128);
+    let hi_r = _mm256_srli_epi16::<8>(_mm256_add_epi16(hi_p, _mm256_srli_epi16::<8>(hi_p)));
+    _mm256_or_si256(_mm256_packus_epi16(lo_r, hi_r), alpha_ff)
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -537,15 +586,14 @@ unsafe fn fill_solid_flat_avx2(
     du_dx: f32,
     mut v: f32,
     dv_dx: f32,
-    cr: u32,
-    cg: u32,
-    cb: u32,
+    rgb: [u32; 3],
     tex_pixels: &[u8],
     tex_h_m1: i32,
 ) {
     use std::arch::x86_64::*;
 
     const { assert!(WIDTH == 1024) };
+    let [cr, cg, cb] = rgb;
     let len = depth_row.len();
     let depth_ptr = depth_row.as_mut_ptr();
     let color_ptr = color_row.as_mut_ptr();
@@ -573,15 +621,11 @@ unsafe fn fill_solid_flat_avx2(
         let zero_i = _mm256_setzero_si256();
         let max_u = _mm256_set1_epi32((WIDTH - 1) as i32);
         let max_v = _mm256_set1_epi32(tex_h_m1);
-        let cr16 = cr as i16;
-        let cg16 = cg as i16;
-        let cb16 = cb as i16;
+        let (cr16, cg16, cb16) = (cr as i16, cg as i16, cb as i16);
         let color16 = _mm256_setr_epi16(
             cr16, cg16, cb16, 255, cr16, cg16, cb16, 255, cr16, cg16, cb16, 255, cr16, cg16, cb16,
             255,
         );
-        let c128 = _mm256_set1_epi16(128);
-        let alpha_ff = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
 
         while i + 8 <= len {
             let d_cur = _mm256_loadu_ps(depth_ptr.add(i));
@@ -597,32 +641,8 @@ unsafe fn fill_solid_flat_avx2(
                 _mm256_storeu_si256(idx_arr.as_mut_ptr().cast(), tidx);
 
                 if mask == 0xFF {
-                    let load_px = |idx: i32| -> i32 {
-                        std::ptr::read_unaligned(tex_u32_ptr.add(idx as usize))
-                    };
-                    let tex = _mm256_setr_epi32(
-                        load_px(idx_arr[0]),
-                        load_px(idx_arr[1]),
-                        load_px(idx_arr[2]),
-                        load_px(idx_arr[3]),
-                        load_px(idx_arr[4]),
-                        load_px(idx_arr[5]),
-                        load_px(idx_arr[6]),
-                        load_px(idx_arr[7]),
-                    );
-                    let lo = _mm256_unpacklo_epi8(tex, zero_i);
-                    let hi = _mm256_unpackhi_epi8(tex, zero_i);
-                    let lo_p = _mm256_add_epi16(_mm256_mullo_epi16(lo, color16), c128);
-                    let lo_r = _mm256_srli_epi16::<8>(_mm256_add_epi16(
-                        lo_p,
-                        _mm256_srli_epi16::<8>(lo_p),
-                    ));
-                    let hi_p = _mm256_add_epi16(_mm256_mullo_epi16(hi, color16), c128);
-                    let hi_r = _mm256_srli_epi16::<8>(_mm256_add_epi16(
-                        hi_p,
-                        _mm256_srli_epi16::<8>(hi_p),
-                    ));
-                    let packed = _mm256_or_si256(_mm256_packus_epi16(lo_r, hi_r), alpha_ff);
+                    let tex = load_tex8(tex_u32_ptr, idx_arr);
+                    let packed = mul_div255_opaque(tex, color16, color16);
                     _mm256_storeu_si256(color_ptr.add(i).cast(), packed);
                     _mm256_storeu_ps(depth_ptr.add(i), z_vec);
                 } else {
@@ -683,12 +703,8 @@ unsafe fn fill_solid_grad_avx2(
     du_dx: f32,
     mut v: f32,
     dv_dx: f32,
-    mut cr: f32,
-    dr_dx: f32,
-    mut cg: f32,
-    dg_dx: f32,
-    mut cb: f32,
-    db_dx: f32,
+    mut rgb: [f32; 3],
+    drgb_dx: [f32; 3],
     tex_pixels: &[u8],
     tex_h_m1: i32,
 ) {
@@ -720,26 +736,25 @@ unsafe fn fill_solid_grad_avx2(
         let dv8 = _mm256_set1_ps(dv_dx * 8.0);
 
         let mut r_vec = _mm256_add_ps(
-            _mm256_set1_ps(cr),
-            _mm256_mul_ps(_mm256_set1_ps(dr_dx), step_f),
+            _mm256_set1_ps(rgb[0]),
+            _mm256_mul_ps(_mm256_set1_ps(drgb_dx[0]), step_f),
         );
-        let dr8 = _mm256_set1_ps(dr_dx * 8.0);
+        let dr8 = _mm256_set1_ps(drgb_dx[0] * 8.0);
         let mut g_vec = _mm256_add_ps(
-            _mm256_set1_ps(cg),
-            _mm256_mul_ps(_mm256_set1_ps(dg_dx), step_f),
+            _mm256_set1_ps(rgb[1]),
+            _mm256_mul_ps(_mm256_set1_ps(drgb_dx[1]), step_f),
         );
-        let dg8 = _mm256_set1_ps(dg_dx * 8.0);
+        let dg8 = _mm256_set1_ps(drgb_dx[1] * 8.0);
         let mut b_vec = _mm256_add_ps(
-            _mm256_set1_ps(cb),
-            _mm256_mul_ps(_mm256_set1_ps(db_dx), step_f),
+            _mm256_set1_ps(rgb[2]),
+            _mm256_mul_ps(_mm256_set1_ps(drgb_dx[2]), step_f),
         );
-        let db8 = _mm256_set1_ps(db_dx * 8.0);
+        let db8 = _mm256_set1_ps(drgb_dx[2] * 8.0);
 
         let zero_i = _mm256_setzero_si256();
         let max_u = _mm256_set1_epi32((WIDTH - 1) as i32);
         let max_v = _mm256_set1_epi32(tex_h_m1);
         let max_255 = _mm256_set1_epi32(255);
-        let c128 = _mm256_set1_epi16(128);
         let alpha_ff = _mm256_set1_epi32(0xFF00_0000_u32 as i32);
 
         while i + 8 <= len {
@@ -763,38 +778,16 @@ unsafe fn fill_solid_grad_avx2(
                     _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(b_vec), zero_i), max_255);
 
                 if mask == 0xFF {
-                    let load_px = |idx: i32| -> i32 {
-                        std::ptr::read_unaligned(tex_u32_ptr.add(idx as usize))
-                    };
-                    let tex = _mm256_setr_epi32(
-                        load_px(idx_arr[0]),
-                        load_px(idx_arr[1]),
-                        load_px(idx_arr[2]),
-                        load_px(idx_arr[3]),
-                        load_px(idx_arr[4]),
-                        load_px(idx_arr[5]),
-                        load_px(idx_arr[6]),
-                        load_px(idx_arr[7]),
-                    );
+                    let tex = load_tex8(tex_u32_ptr, idx_arr);
                     let col = _mm256_or_si256(
                         _mm256_or_si256(ri, _mm256_slli_epi32::<8>(gi)),
                         _mm256_or_si256(_mm256_slli_epi32::<16>(bi), alpha_ff),
                     );
-                    let lo = _mm256_unpacklo_epi8(tex, zero_i);
-                    let hi = _mm256_unpackhi_epi8(tex, zero_i);
-                    let clo = _mm256_unpacklo_epi8(col, zero_i);
-                    let chi = _mm256_unpackhi_epi8(col, zero_i);
-                    let lo_p = _mm256_add_epi16(_mm256_mullo_epi16(lo, clo), c128);
-                    let lo_r = _mm256_srli_epi16::<8>(_mm256_add_epi16(
-                        lo_p,
-                        _mm256_srli_epi16::<8>(lo_p),
-                    ));
-                    let hi_p = _mm256_add_epi16(_mm256_mullo_epi16(hi, chi), c128);
-                    let hi_r = _mm256_srli_epi16::<8>(_mm256_add_epi16(
-                        hi_p,
-                        _mm256_srli_epi16::<8>(hi_p),
-                    ));
-                    let packed = _mm256_or_si256(_mm256_packus_epi16(lo_r, hi_r), alpha_ff);
+                    let packed = mul_div255_opaque(
+                        tex,
+                        _mm256_unpacklo_epi8(col, zero_i),
+                        _mm256_unpackhi_epi8(col, zero_i),
+                    );
                     _mm256_storeu_si256(color_ptr.add(i).cast(), packed);
                     _mm256_storeu_ps(depth_ptr.add(i), z_vec);
                 } else {
@@ -837,9 +830,9 @@ unsafe fn fill_solid_grad_avx2(
         z += dz_dx * fi;
         u += du_dx * fi;
         v += dv_dx * fi;
-        cr += dr_dx * fi;
-        cg += dg_dx * fi;
-        cb += db_dx * fi;
+        rgb[0] += drgb_dx[0] * fi;
+        rgb[1] += drgb_dx[1] * fi;
+        rgb[2] += drgb_dx[2] * fi;
     }
 
     let tex_h_m1_u = tex_h_m1 as usize;
@@ -848,9 +841,9 @@ unsafe fn fill_solid_grad_avx2(
             let tx = (u as usize).min(WIDTH - 1);
             let ty = (v as usize).min(tex_h_m1_u);
             let off = ((ty << 10) + tx) * 4;
-            let ri = (cr + 0.5).clamp(0.0, 255.0) as u32;
-            let gi = (cg + 0.5).clamp(0.0, 255.0) as u32;
-            let bi = (cb + 0.5).clamp(0.0, 255.0) as u32;
+            let ri = (rgb[0] + 0.5).clamp(0.0, 255.0) as u32;
+            let gi = (rgb[1] + 0.5).clamp(0.0, 255.0) as u32;
+            let bi = (rgb[2] + 0.5).clamp(0.0, 255.0) as u32;
             let r = div255_round(u32::from(*tex_pixels.get_unchecked(off)) * ri);
             let g = div255_round(u32::from(*tex_pixels.get_unchecked(off + 1)) * gi);
             let b = div255_round(u32::from(*tex_pixels.get_unchecked(off + 2)) * bi);
@@ -860,9 +853,9 @@ unsafe fn fill_solid_grad_avx2(
         z += dz_dx;
         u += du_dx;
         v += dv_dx;
-        cr += dr_dx;
-        cg += dg_dx;
-        cb += db_dx;
+        rgb[0] += drgb_dx[0];
+        rgb[1] += drgb_dx[1];
+        rgb[2] += drgb_dx[2];
         i += 1;
     }
 }
@@ -871,31 +864,14 @@ unsafe fn fill_solid_grad_avx2(
 // Scanline span rasterization for trapezoid slabs
 // ---------------------------------------------------------------------------
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn rasterize_span_slab(
     prim: &PrimSetup,
     grads: &[ColorGrad],
-    y_start: f32,
-    y_end: f32,
-    xl_base: f32,
-    yl_anchor: f32,
-    xl_slope: f32,
-    xr_base: f32,
-    yr_anchor: f32,
-    xr_slope: f32,
-    tx0: usize,
-    ty0: usize,
-    tw: usize,
-    th: usize,
-    tile_color: &mut [u32],
-    tile_depth: &mut [f32],
-    tex_pixels: &[u8],
-    tex_h_m1: usize,
-    use_avx2: bool,
+    slab: SpanSlab,
+    tile: &mut TileTarget<'_>,
 ) {
-    let iy0 = ((y_start - 0.5).ceil().max(ty0 as f32)) as usize;
-    let iy1 = ((y_end - 0.5).ceil().min((ty0 + th) as f32)) as usize;
+    let iy0 = ((slab.y_start - 0.5).ceil().max(tile.y0 as f32)) as usize;
+    let iy1 = ((slab.y_end - 0.5).ceil().min((tile.y0 + tile.h) as f32)) as usize;
     if iy0 >= iy1 {
         return;
     }
@@ -903,8 +879,8 @@ fn rasterize_span_slab(
     let layer = prim.flags & 3;
     let min_x_f = prim.min_x as f32;
     let min_y_f = prim.min_y as f32;
-    let tx0_f = tx0 as f32;
-    let tx1_f = (tx0 + tw) as f32;
+    let tx0_f = tile.x0 as f32;
+    let tx1_f = (tile.x0 + tile.w) as f32;
     let dy_start = iy0 as f32 - min_y_f;
 
     let mut z_y = prim.z_0 + prim.dz_dy * dy_start;
@@ -917,8 +893,8 @@ fn rasterize_span_slab(
         let cb = u32::from(prim.flat_color[2]);
         for y in iy0..iy1 {
             let yf = y as f32 + 0.5;
-            let xl = xl_base + (yf - yl_anchor) * xl_slope;
-            let xr = xr_base + (yf - yr_anchor) * xr_slope;
+            let xl = slab.xl_base + (yf - slab.yl_anchor) * slab.xl_slope;
+            let xr = slab.xr_base + (yf - slab.yr_anchor) * slab.xr_slope;
             let xs = ((xl - 0.5).ceil().max(tx0_f)) as usize;
             let xe = ((xr - 0.5).ceil().min(tx1_f)) as usize;
             if xs < xe {
@@ -927,13 +903,13 @@ fn rasterize_span_slab(
                 let mut z = z_y + prim.dz_dx * dxf;
                 let mut u = u_y + prim.du_dx * dxf;
                 let mut v = v_y + prim.dv_dx * dxf;
-                let row_idx = (y - ty0) * tw + (xs - tx0);
-                let depth_row = &mut tile_depth[row_idx..row_idx + len];
-                let color_row = &mut tile_color[row_idx..row_idx + len];
+                let row_idx = (y - tile.y0) * tile.w + (xs - tile.x0);
+                let depth_row = &mut tile.depth[row_idx..row_idx + len];
+                let color_row = &mut tile.color[row_idx..row_idx + len];
 
                 #[cfg(target_arch = "x86_64")]
-                if use_avx2 && len >= 8 {
-                    // SAFETY: `use_avx2` verified AVX2 support; texel coordinates are clamped.
+                if tile.use_avx2 && len >= 8 {
+                    // SAFETY: `tile.use_avx2` verified AVX2 support; texel coords are clamped.
                     unsafe {
                         fill_solid_flat_avx2(
                             depth_row,
@@ -944,11 +920,9 @@ fn rasterize_span_slab(
                             prim.du_dx,
                             v,
                             prim.dv_dx,
-                            cr,
-                            cg,
-                            cb,
-                            tex_pixels,
-                            tex_h_m1 as i32,
+                            [cr, cg, cb],
+                            tile.tex,
+                            tile.tex_h_m1 as i32,
                         );
                     }
                     z_y += prim.dz_dy;
@@ -956,15 +930,14 @@ fn rasterize_span_slab(
                     v_y += prim.dv_dy;
                     continue;
                 }
-                let _ = use_avx2;
                 for i in 0..len {
                     if z <= depth_row[i] {
                         let tx = (u as usize).min(WIDTH - 1);
-                        let ty = (v as usize).min(tex_h_m1);
+                        let ty = (v as usize).min(tile.tex_h_m1);
                         let off = (ty * WIDTH + tx) * 4;
-                        let r = div255_round(u32::from(tex_pixels[off]) * cr);
-                        let g = div255_round(u32::from(tex_pixels[off + 1]) * cg);
-                        let b = div255_round(u32::from(tex_pixels[off + 2]) * cb);
+                        let r = div255_round(u32::from(tile.tex[off]) * cr);
+                        let g = div255_round(u32::from(tile.tex[off + 1]) * cg);
+                        let b = div255_round(u32::from(tile.tex[off + 2]) * cb);
                         color_row[i] = u32::from_ne_bytes([r, g, b, 255]);
                         depth_row[i] = z;
                     }
@@ -987,8 +960,8 @@ fn rasterize_span_slab(
         let mut b_y = g.b_0 + g.db_dy * dy_start;
         for y in iy0..iy1 {
             let yf = y as f32 + 0.5;
-            let xl = xl_base + (yf - yl_anchor) * xl_slope;
-            let xr = xr_base + (yf - yr_anchor) * xr_slope;
+            let xl = slab.xl_base + (yf - slab.yl_anchor) * slab.xl_slope;
+            let xr = slab.xr_base + (yf - slab.yr_anchor) * slab.xr_slope;
             let xs = ((xl - 0.5).ceil().max(tx0_f)) as usize;
             let xe = ((xr - 0.5).ceil().min(tx1_f)) as usize;
             if xs < xe {
@@ -1000,13 +973,13 @@ fn rasterize_span_slab(
                 let mut cr = r_y + g.dr_dx * dxf;
                 let mut cg = g_y + g.dg_dx * dxf;
                 let mut cb = b_y + g.db_dx * dxf;
-                let row_idx = (y - ty0) * tw + (xs - tx0);
-                let depth_row = &mut tile_depth[row_idx..row_idx + len];
-                let color_row = &mut tile_color[row_idx..row_idx + len];
+                let row_idx = (y - tile.y0) * tile.w + (xs - tile.x0);
+                let depth_row = &mut tile.depth[row_idx..row_idx + len];
+                let color_row = &mut tile.color[row_idx..row_idx + len];
 
                 #[cfg(target_arch = "x86_64")]
-                if use_avx2 && len >= 8 {
-                    // SAFETY: `use_avx2` verified AVX2 support; texel coordinates are clamped.
+                if tile.use_avx2 && len >= 8 {
+                    // SAFETY: `tile.use_avx2` verified AVX2 support; texel coords are clamped.
                     unsafe {
                         fill_solid_grad_avx2(
                             depth_row,
@@ -1017,14 +990,10 @@ fn rasterize_span_slab(
                             prim.du_dx,
                             v,
                             prim.dv_dx,
-                            cr,
-                            g.dr_dx,
-                            cg,
-                            g.dg_dx,
-                            cb,
-                            g.db_dx,
-                            tex_pixels,
-                            tex_h_m1 as i32,
+                            [cr, cg, cb],
+                            [g.dr_dx, g.dg_dx, g.db_dx],
+                            tile.tex,
+                            tile.tex_h_m1 as i32,
                         );
                     }
                     z_y += prim.dz_dy;
@@ -1035,18 +1004,17 @@ fn rasterize_span_slab(
                     b_y += g.db_dy;
                     continue;
                 }
-                let _ = use_avx2;
                 for i in 0..len {
                     if z <= depth_row[i] {
                         let tx = (u as usize).min(WIDTH - 1);
-                        let ty = (v as usize).min(tex_h_m1);
+                        let ty = (v as usize).min(tile.tex_h_m1);
                         let off = (ty * WIDTH + tx) * 4;
                         let ri = (cr + 0.5).clamp(0.0, 255.0) as u32;
                         let gi = (cg + 0.5).clamp(0.0, 255.0) as u32;
                         let bi = (cb + 0.5).clamp(0.0, 255.0) as u32;
-                        let r = div255_round(u32::from(tex_pixels[off]) * ri);
-                        let g_ = div255_round(u32::from(tex_pixels[off + 1]) * gi);
-                        let b = div255_round(u32::from(tex_pixels[off + 2]) * bi);
+                        let r = div255_round(u32::from(tile.tex[off]) * ri);
+                        let g_ = div255_round(u32::from(tile.tex[off + 1]) * gi);
+                        let b = div255_round(u32::from(tile.tex[off + 2]) * bi);
                         color_row[i] = u32::from_ne_bytes([r, g_, b, 255]);
                         depth_row[i] = z;
                     }
@@ -1072,57 +1040,26 @@ fn rasterize_span_slab(
     // (e.g. grass_block_side_overlay drawn on top of grass_block_side) across SIMD/scalar z paths.
     let write_depth = layer == LAYER_CUTOUT;
     let z_eps = if write_depth { 5e-7f32 } else { 0.0f32 };
-    let is_flat = prim.grad_idx == u32::MAX;
-    let (
-        mut r_y,
-        dr_dx,
-        dr_dy,
-        mut g_y,
-        dg_dx,
-        dg_dy,
-        mut b_y,
-        db_dx,
-        db_dy,
-        mut a_y,
-        da_dx,
-        da_dy,
-    ) = if is_flat {
-        (
-            f32::from(prim.flat_color[0]),
-            0.0,
-            0.0,
-            f32::from(prim.flat_color[1]),
-            0.0,
-            0.0,
-            f32::from(prim.flat_color[2]),
-            0.0,
-            0.0,
-            f32::from(prim.flat_color[3]),
-            0.0,
-            0.0,
-        )
+    let (mut rgba_y, drgba_dx, drgba_dy) = if prim.grad_idx == u32::MAX {
+        (prim.flat_color.map(f32::from), [0.0; 4], [0.0; 4])
     } else {
         let g = &grads[prim.grad_idx as usize];
         (
-            g.r_0 + g.dr_dy * dy_start,
-            g.dr_dx,
-            g.dr_dy,
-            g.g_0 + g.dg_dy * dy_start,
-            g.dg_dx,
-            g.dg_dy,
-            g.b_0 + g.db_dy * dy_start,
-            g.db_dx,
-            g.db_dy,
-            g.a_0 + g.da_dy * dy_start,
-            g.da_dx,
-            g.da_dy,
+            [
+                g.r_0 + g.dr_dy * dy_start,
+                g.g_0 + g.dg_dy * dy_start,
+                g.b_0 + g.db_dy * dy_start,
+                g.a_0 + g.da_dy * dy_start,
+            ],
+            [g.dr_dx, g.dg_dx, g.db_dx, g.da_dx],
+            [g.dr_dy, g.dg_dy, g.db_dy, g.da_dy],
         )
     };
 
     for y in iy0..iy1 {
         let yf = y as f32 + 0.5;
-        let xl = xl_base + (yf - yl_anchor) * xl_slope;
-        let xr = xr_base + (yf - yr_anchor) * xr_slope;
+        let xl = slab.xl_base + (yf - slab.yl_anchor) * slab.xl_slope;
+        let xr = slab.xr_base + (yf - slab.yr_anchor) * slab.xr_slope;
         let xs = ((xl - 0.5).ceil().max(tx0_f)) as usize;
         let xe = ((xr - 0.5).ceil().min(tx1_f)) as usize;
         if xs < xe {
@@ -1131,26 +1068,28 @@ fn rasterize_span_slab(
             let mut z = z_y + prim.dz_dx * dxf;
             let mut u = u_y + prim.du_dx * dxf;
             let mut v = v_y + prim.dv_dx * dxf;
-            let mut cr = r_y + dr_dx * dxf;
-            let mut cg = g_y + dg_dx * dxf;
-            let mut cb = b_y + db_dx * dxf;
-            let mut ca = a_y + da_dx * dxf;
-            let row_idx = (y - ty0) * tw + (xs - tx0);
-            let depth_row = &mut tile_depth[row_idx..row_idx + len];
-            let color_row = &mut tile_color[row_idx..row_idx + len];
+            let mut c = [
+                rgba_y[0] + drgba_dx[0] * dxf,
+                rgba_y[1] + drgba_dx[1] * dxf,
+                rgba_y[2] + drgba_dx[2] * dxf,
+                rgba_y[3] + drgba_dx[3] * dxf,
+            ];
+            let row_idx = (y - tile.y0) * tile.w + (xs - tile.x0);
+            let depth_row = &mut tile.depth[row_idx..row_idx + len];
+            let color_row = &mut tile.color[row_idx..row_idx + len];
             for i in 0..len {
                 if z <= depth_row[i] + z_eps {
                     let tx = (u as usize).min(WIDTH - 1);
-                    let ty = (v as usize).min(tex_h_m1);
+                    let ty = (v as usize).min(tile.tex_h_m1);
                     let off = (ty * WIDTH + tx) * 4;
-                    let ta = tex_pixels[off + 3];
+                    let ta = tile.tex[off + 3];
                     if ta != 0 {
-                        let sa = f32::from(ta) * ca * (1.0 / 255.0);
+                        let sa = f32::from(ta) * c[3] * (1.0 / 255.0);
                         let alpha = sa * (1.0 / 255.0);
                         if alpha >= 0.01 {
-                            let sr = f32::from(tex_pixels[off]) * cr * (1.0 / 255.0);
-                            let sg = f32::from(tex_pixels[off + 1]) * cg * (1.0 / 255.0);
-                            let sb = f32::from(tex_pixels[off + 2]) * cb * (1.0 / 255.0);
+                            let sr = f32::from(tile.tex[off]) * c[0] * (1.0 / 255.0);
+                            let sg = f32::from(tile.tex[off + 1]) * c[1] * (1.0 / 255.0);
+                            let sb = f32::from(tile.tex[off + 2]) * c[2] * (1.0 / 255.0);
                             if alpha >= 0.9999 {
                                 color_row[i] = u32::from_ne_bytes([
                                     sr.round() as u8,
@@ -1176,37 +1115,21 @@ fn rasterize_span_slab(
                 z += prim.dz_dx;
                 u += prim.du_dx;
                 v += prim.dv_dx;
-                cr += dr_dx;
-                cg += dg_dx;
-                cb += db_dx;
-                ca += da_dx;
+                for ch in 0..4 {
+                    c[ch] += drgba_dx[ch];
+                }
             }
         }
         z_y += prim.dz_dy;
         u_y += prim.du_dy;
         v_y += prim.dv_dy;
-        r_y += dr_dy;
-        g_y += dg_dy;
-        b_y += db_dy;
-        a_y += da_dy;
+        for ch in 0..4 {
+            rgba_y[ch] += drgba_dy[ch];
+        }
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn rasterize_prim_in_tile(
-    prim: &PrimSetup,
-    grads: &[ColorGrad],
-    tx0: usize,
-    ty0: usize,
-    tw: usize,
-    th: usize,
-    tile_color: &mut [u32],
-    tile_depth: &mut [f32],
-    tex_pixels: &[u8],
-    tex_h_m1: usize,
-    use_avx2: bool,
-) {
+fn rasterize_prim_in_tile(prim: &PrimSetup, grads: &[ColorGrad], tile: &mut TileTarget<'_>) {
     if (prim.flags & 4) != 0 {
         // Convex CW quad with topmost vertex at `pts[0]`.
         let p = &prim.pts;
@@ -1215,7 +1138,6 @@ fn rasterize_prim_in_tile(
         let mut l_next = 3usize;
         let mut r_next = 1usize;
         let mut y_cur = p[0][1];
-        // Skip any horizontal top edge on left or right chain.
         while p[l_next][1] <= y_cur && l_next != ri {
             li = l_next;
             l_next = (li + 3) & 3;
@@ -1231,11 +1153,20 @@ fn rasterize_prim_in_tile(
                 break;
             }
             let y_next = yl_end.min(yr_end);
-            let xl_slope = (p[l_next][0] - p[li][0]) / (yl_end - p[li][1]);
-            let xr_slope = (p[r_next][0] - p[ri][0]) / (yr_end - p[ri][1]);
             rasterize_span_slab(
-                prim, grads, y_cur, y_next, p[li][0], p[li][1], xl_slope, p[ri][0], p[ri][1],
-                xr_slope, tx0, ty0, tw, th, tile_color, tile_depth, tex_pixels, tex_h_m1, use_avx2,
+                prim,
+                grads,
+                SpanSlab {
+                    y_start: y_cur,
+                    y_end: y_next,
+                    xl_base: p[li][0],
+                    yl_anchor: p[li][1],
+                    xl_slope: (p[l_next][0] - p[li][0]) / (yl_end - p[li][1]),
+                    xr_base: p[ri][0],
+                    yr_anchor: p[ri][1],
+                    xr_slope: (p[r_next][0] - p[ri][0]) / (yr_end - p[ri][1]),
+                },
+                tile,
             );
             y_cur = y_next;
             if yl_end <= y_cur {
@@ -1256,37 +1187,61 @@ fn rasterize_prim_in_tile(
     // Triangle with `pts[0..3]` sorted by `(y, x)`.
     let [p0, p1, p2, _] = prim.pts;
     let dx_long = (p2[0] - p0[0]) / (p2[1] - p0[1]);
-    let x_mid = p0[0] + (p1[1] - p0[1]) * dx_long;
-    let p1_is_left = p1[0] < x_mid;
+    let p1_is_left = p1[0] < p0[0] + (p1[1] - p0[1]) * dx_long;
 
     if p1[1] > p0[1] {
         let dx_top = (p1[0] - p0[0]) / (p1[1] - p0[1]);
-        let (xl_s, xr_s) = if p1_is_left {
+        let (xl_slope, xr_slope) = if p1_is_left {
             (dx_top, dx_long)
         } else {
             (dx_long, dx_top)
         };
         rasterize_span_slab(
-            prim, grads, p0[1], p1[1], p0[0], p0[1], xl_s, p0[0], p0[1], xr_s, tx0, ty0, tw, th,
-            tile_color, tile_depth, tex_pixels, tex_h_m1, use_avx2,
+            prim,
+            grads,
+            SpanSlab {
+                y_start: p0[1],
+                y_end: p1[1],
+                xl_base: p0[0],
+                yl_anchor: p0[1],
+                xl_slope,
+                xr_base: p0[0],
+                yr_anchor: p0[1],
+                xr_slope,
+            },
+            tile,
         );
     }
     if p2[1] > p1[1] {
         let dx_bot = (p2[0] - p1[0]) / (p2[1] - p1[1]);
-        let (xl_b, yl_a, xl_s, xr_b, yr_a, xr_s) = if p1_is_left {
-            (p1[0], p1[1], dx_bot, p0[0], p0[1], dx_long)
+        let slab = if p1_is_left {
+            SpanSlab {
+                y_start: p1[1],
+                y_end: p2[1],
+                xl_base: p1[0],
+                yl_anchor: p1[1],
+                xl_slope: dx_bot,
+                xr_base: p0[0],
+                yr_anchor: p0[1],
+                xr_slope: dx_long,
+            }
         } else {
-            (p0[0], p0[1], dx_long, p1[0], p1[1], dx_bot)
+            SpanSlab {
+                y_start: p1[1],
+                y_end: p2[1],
+                xl_base: p0[0],
+                yl_anchor: p0[1],
+                xl_slope: dx_long,
+                xr_base: p1[0],
+                yr_anchor: p1[1],
+                xr_slope: dx_bot,
+            }
         };
-        rasterize_span_slab(
-            prim, grads, p1[1], p2[1], xl_b, yl_a, xl_s, xr_b, yr_a, xr_s, tx0, ty0, tw, th,
-            tile_color, tile_depth, tex_pixels, tex_h_m1, use_avx2,
-        );
+        rasterize_span_slab(prim, grads, slab, tile);
     }
 }
 
 /// Write a rendered sample tile into the output band (`premultiplied`, `scale == 1`, or `scale == 2`).
-#[inline]
 #[allow(clippy::too_many_arguments)]
 fn flush_tile(
     tile_color: &[u32],
@@ -1393,63 +1348,58 @@ fn flush_tile(
     }
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
+struct SetupOut {
+    prims: Vec<PrimSetup>,
+    grads: Vec<ColorGrad>,
+    tile_counts: Vec<u32>,
+    total_binned: usize,
+}
+
 fn setup_index_range(
-    vertices: &[Vertex],
+    ctx: &BinCtx<'_>,
     indices: &[u32],
     layer: u8,
-    half: f32,
-    samples: u32,
-    tex_w_f: f32,
-    tex_h_f: f32,
-    tile_s: usize,
-    tiles_x: usize,
-    prims: &mut Vec<PrimSetup>,
-    grads: &mut Vec<ColorGrad>,
-    tile_counts: &mut [u32],
-    total_binned: &mut usize,
+    out: &mut SetupOut,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let tris = indices.as_chunks::<3>().0;
     let mut i = 0usize;
     let mut emit = |mut setup: PrimSetup, grad: Option<ColorGrad>| {
         if let Some(g) = grad {
-            setup.grad_idx = grads.len() as u32;
-            grads.push(g);
+            setup.grad_idx = out.grads.len() as u32;
+            out.grads.push(g);
         }
-        let tx0 = setup.min_x as usize / tile_s;
-        let tx1 = (setup.max_x as usize - 1) / tile_s;
-        let ty0 = setup.min_y as usize / tile_s;
-        let ty1 = (setup.max_y as usize - 1) / tile_s;
+        let tx0 = setup.min_x as usize / ctx.tile_s;
+        let tx1 = (setup.max_x as usize - 1) / ctx.tile_s;
+        let ty0 = setup.min_y as usize / ctx.tile_s;
+        let ty1 = (setup.max_y as usize - 1) / ctx.tile_s;
         for ty in ty0..=ty1 {
-            let row = ty * tiles_x;
+            let row = ty * ctx.tiles_x;
             for tx in tx0..=tx1 {
-                tile_counts[row + tx] += 1;
-                *total_binned += 1;
+                out.tile_counts[row + tx] += 1;
+                out.total_binned += 1;
             }
         }
-        prims.push(setup);
+        out.prims.push(setup);
     };
 
     while i < tris.len() {
         if i & 1023 == 0 {
             check(cancel)?;
         }
-        // Fast path: pair `[a, b, c]` + `[a, c, d]` into a single convex planar quad primitive.
+        // Pair `[a, b, c]` + `[a, c, d]` into a single convex planar quad primitive.
         if i + 1 < tris.len() {
             let t0 = tris[i];
             let t1 = tris[i + 1];
             if t0[0] == t1[0] && t0[2] == t1[1] {
                 if let Some((setup, grad)) = try_build_quad(
-                    &vertices[t0[0] as usize],
-                    &vertices[t0[1] as usize],
-                    &vertices[t0[2] as usize],
-                    &vertices[t1[2] as usize],
-                    half,
-                    samples,
-                    tex_w_f,
-                    tex_h_f,
+                    [
+                        &ctx.vertices[t0[0] as usize],
+                        &ctx.vertices[t0[1] as usize],
+                        &ctx.vertices[t0[2] as usize],
+                        &ctx.vertices[t1[2] as usize],
+                    ],
+                    ctx,
                     layer,
                 ) {
                     emit(setup, grad);
@@ -1460,13 +1410,12 @@ fn setup_index_range(
         }
         let t = tris[i];
         if let Some((setup, grad)) = build_tri(
-            &vertices[t[0] as usize],
-            &vertices[t[1] as usize],
-            &vertices[t[2] as usize],
-            half,
-            samples,
-            tex_w_f,
-            tex_h_f,
+            [
+                &ctx.vertices[t[0] as usize],
+                &ctx.vertices[t[1] as usize],
+                &ctx.vertices[t[2] as usize],
+            ],
+            ctx,
             layer,
         ) {
             emit(setup, grad);
@@ -1492,24 +1441,27 @@ fn draw_tiled(
     }
 
     let samples = size * scale;
-    let half = samples as f32 * 0.5;
-    let tex_h = assets.pixels.len() / (4 * WIDTH);
+    let tex_h = assets.atlas_height();
     let tex_h_m1 = tex_h - 1;
-    let tex_w_f = WIDTH as f32;
-    let tex_h_f = tex_h as f32;
-
     let tile_s = TILE_OUT * scale as usize;
     let tiles_x = (size as usize).div_ceil(TILE_OUT);
     let tiles_y = (size as usize).div_ceil(TILE_OUT);
     let num_tiles = tiles_x * tiles_y;
+    let ctx = BinCtx {
+        vertices: &mesh.vertices,
+        half: samples as f32 * 0.5,
+        samples: samples as f32,
+        tex_w: WIDTH as f32,
+        tex_h: tex_h as f32,
+        tile_s,
+        tiles_x,
+    };
 
     let solid_end = (mesh.solid_indices as usize).min(mesh.indices.len());
     let opaque_end = (mesh.opaque_indices as usize).min(mesh.indices.len());
     let total_tris = mesh.indices.len() / 3;
     let est_prims = (mesh.indices.len() / 6).max(1);
 
-    // Lazily start the worker pool only when the frame has enough work to amortize thread creation,
-    // or reuse it immediately if already warm from an earlier render on this Renderer.
     let pool: Option<&WorkerPool> = pool_cell.and_then(|cell| {
         if let Some(existing) = cell.get() {
             Some(existing)
@@ -1520,10 +1472,12 @@ fn draw_tiled(
         }
     });
 
-    let mut prims = Vec::with_capacity(est_prims);
-    let mut grads: Vec<ColorGrad> = Vec::new();
-    let mut tile_counts = vec![0u32; num_tiles];
-    let mut total_binned = 0usize;
+    let mut setup = SetupOut {
+        prims: Vec::with_capacity(est_prims),
+        grads: Vec::new(),
+        tile_counts: vec![0u32; num_tiles],
+        total_binned: 0,
+    };
 
     let ranges = [
         (0..solid_end, LAYER_SOLID),
@@ -1531,7 +1485,6 @@ fn draw_tiled(
         (opaque_end..mesh.indices.len(), LAYER_BLEND),
     ];
 
-    // Parallel primitive setup when using a worker pool on larger meshes.
     if let Some(p) = pool.filter(|p| p.max_threads() > 1 && total_tris >= 4096) {
         let workers = p.max_threads().min(8);
         for (range, layer) in ranges {
@@ -1540,30 +1493,13 @@ fn draw_tiled(
             }
             let slice = &mesh.indices[range];
             if slice.len() < 6 * 512 {
-                setup_index_range(
-                    &mesh.vertices,
-                    slice,
-                    layer,
-                    half,
-                    samples,
-                    tex_w_f,
-                    tex_h_f,
-                    tile_s,
-                    tiles_x,
-                    &mut prims,
-                    &mut grads,
-                    &mut tile_counts,
-                    &mut total_binned,
-                    cancel,
-                )?;
+                setup_index_range(&ctx, slice, layer, &mut setup, cancel)?;
                 continue;
             }
-            // Split along 6-index (quad) boundaries so quad pairing stays intact across chunks.
             let num_quads = slice.len() / 6;
             let chunk_quads = num_quads.div_ceil(workers);
             let active = num_quads.div_ceil(chunk_quads).min(workers);
-            type SetupChunk = (Vec<PrimSetup>, Vec<ColorGrad>, Vec<u32>, usize);
-            let slots: Vec<Mutex<Option<SetupChunk>>> =
+            let slots: Vec<Mutex<Option<SetupOut>>> =
                 (0..active).map(|_| Mutex::new(None)).collect();
             p.run(active, &|wid| {
                 let q0 = wid * chunk_quads;
@@ -1577,92 +1513,62 @@ fn draw_tiled(
                     return;
                 }
                 let sub = &slice[idx0..idx1];
-                let mut lp = Vec::with_capacity(sub.len() / 6 + 1);
-                let mut lg = Vec::new();
-                let mut lc = vec![0u32; num_tiles];
-                let mut lb = 0usize;
-                let _ = setup_index_range(
-                    &mesh.vertices,
-                    sub,
-                    layer,
-                    half,
-                    samples,
-                    tex_w_f,
-                    tex_h_f,
-                    tile_s,
-                    tiles_x,
-                    &mut lp,
-                    &mut lg,
-                    &mut lc,
-                    &mut lb,
-                    cancel,
-                );
-                *slots[wid].lock().unwrap_or_else(|e| e.into_inner()) = Some((lp, lg, lc, lb));
+                let mut local = SetupOut {
+                    prims: Vec::with_capacity(sub.len() / 6 + 1),
+                    grads: Vec::new(),
+                    tile_counts: vec![0u32; num_tiles],
+                    total_binned: 0,
+                };
+                let _ = setup_index_range(&ctx, sub, layer, &mut local, cancel);
+                *slots[wid].lock().unwrap_or_else(|e| e.into_inner()) = Some(local);
             });
             check(cancel)?;
             for slot in slots {
-                if let Some((mut lp, lg, lc, lb)) =
-                    slot.into_inner().unwrap_or_else(|e| e.into_inner())
-                {
-                    let grad_off = grads.len() as u32;
-                    if grad_off > 0 && !lg.is_empty() {
-                        for pr in &mut lp {
+                if let Some(mut local) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    let grad_off = setup.grads.len() as u32;
+                    if grad_off > 0 && !local.grads.is_empty() {
+                        for pr in &mut local.prims {
                             if pr.grad_idx != u32::MAX {
                                 pr.grad_idx += grad_off;
                             }
                         }
                     }
-                    grads.extend(lg);
-                    prims.extend(lp);
-                    for (dst, src) in tile_counts.iter_mut().zip(lc) {
+                    setup.grads.extend(local.grads);
+                    setup.prims.extend(local.prims);
+                    for (dst, src) in setup.tile_counts.iter_mut().zip(local.tile_counts) {
                         *dst += src;
                     }
-                    total_binned += lb;
+                    setup.total_binned += local.total_binned;
                 }
             }
         }
     } else {
         for (range, layer) in ranges {
             if !range.is_empty() {
-                setup_index_range(
-                    &mesh.vertices,
-                    &mesh.indices[range],
-                    layer,
-                    half,
-                    samples,
-                    tex_w_f,
-                    tex_h_f,
-                    tile_s,
-                    tiles_x,
-                    &mut prims,
-                    &mut grads,
-                    &mut tile_counts,
-                    &mut total_binned,
-                    cancel,
-                )?;
+                setup_index_range(&ctx, &mesh.indices[range], layer, &mut setup, cancel)?;
             }
         }
     }
 
-    if prims.is_empty() {
+    if setup.prims.is_empty() {
         return Ok(out);
     }
 
     let mut tile_offsets = Vec::with_capacity(num_tiles + 1);
     let mut acc = 0usize;
-    for &c in &tile_counts {
+    for &c in &setup.tile_counts {
         tile_offsets.push(acc);
         acc += c as usize;
     }
     tile_offsets.push(acc);
 
     let mut tile_cursor = tile_offsets[..num_tiles].to_vec();
-    let mut binned = vec![0u32; total_binned];
-    for (prim_idx, setup) in prims.iter().enumerate() {
-        let tx0 = setup.min_x as usize / tile_s;
-        let tx1 = (setup.max_x as usize - 1) / tile_s;
-        let ty0 = setup.min_y as usize / tile_s;
-        let ty1 = (setup.max_y as usize - 1) / tile_s;
+    let mut binned = vec![0u32; setup.total_binned];
+    for (prim_idx, p) in setup.prims.iter().enumerate() {
+        let tx0 = p.min_x as usize / tile_s;
+        let tx1 = (p.max_x as usize - 1) / tile_s;
+        let ty0 = p.min_y as usize / tile_s;
+        let ty1 = (p.max_y as usize - 1) / tile_s;
         let id = prim_idx as u32;
         for ty in ty0..=ty1 {
             let row = ty * tiles_x;
@@ -1681,103 +1587,111 @@ fn draw_tiled(
 
     let size_u = size as usize;
     let scale_u = scale as usize;
-    let tex_pixels: &[u8] = &assets.pixels;
     let band_bytes = size_u * TILE_OUT * 4;
 
-    let process_band =
-        |ty: usize, band: &mut [u8], tile_color: &mut Vec<u32>, tile_depth: &mut Vec<f32>| {
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let out_y0 = ty * TILE_OUT;
-            let out_h = (size_u - out_y0).min(TILE_OUT);
-            let sy0 = out_y0 * scale_u;
-            let sh = out_h * scale_u;
-            let row = ty * tiles_x;
-
-            for tx in 0..tiles_x {
-                let tid = row + tx;
-                let start = tile_offsets[tid];
-                let end = tile_offsets[tid + 1];
-                if start == end {
-                    continue;
+    assets.with_pixels(false, |tex_pixels| {
+        let process_band =
+            |ty: usize, band: &mut [u8], tile_color: &mut Vec<u32>, tile_depth: &mut Vec<f32>| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
                 }
-                let out_x0 = tx * TILE_OUT;
-                let out_w = (size_u - out_x0).min(TILE_OUT);
-                let sx0 = out_x0 * scale_u;
-                let sw = out_w * scale_u;
-                let pixels = sw * sh;
-                tile_color.clear();
-                tile_color.resize(pixels, 0);
-                tile_depth.clear();
-                tile_depth.resize(pixels, 1.0);
+                let out_y0 = ty * TILE_OUT;
+                let out_h = (size_u - out_y0).min(TILE_OUT);
+                let sy0 = out_y0 * scale_u;
+                let sh = out_h * scale_u;
+                let row = ty * tiles_x;
 
-                for &prim_idx in &binned[start..end] {
-                    rasterize_prim_in_tile(
-                        &prims[prim_idx as usize],
-                        &grads,
-                        sx0,
-                        sy0,
-                        sw,
-                        sh,
-                        tile_color,
-                        tile_depth,
-                        tex_pixels,
+                for tx in 0..tiles_x {
+                    let tid = row + tx;
+                    let start = tile_offsets[tid];
+                    let end = tile_offsets[tid + 1];
+                    if start == end {
+                        continue;
+                    }
+                    let out_x0 = tx * TILE_OUT;
+                    let out_w = (size_u - out_x0).min(TILE_OUT);
+                    let sx0 = out_x0 * scale_u;
+                    let sw = out_w * scale_u;
+                    let pixels = sw * sh;
+                    tile_color.clear();
+                    tile_color.resize(pixels, 0);
+                    tile_depth.clear();
+                    tile_depth.resize(pixels, 1.0);
+
+                    let mut target = TileTarget {
+                        x0: sx0,
+                        y0: sy0,
+                        w: sw,
+                        h: sh,
+                        color: tile_color,
+                        depth: tile_depth,
+                        tex: tex_pixels,
                         tex_h_m1,
                         use_avx2,
+                    };
+                    for &prim_idx in &binned[start..end] {
+                        rasterize_prim_in_tile(
+                            &setup.prims[prim_idx as usize],
+                            &setup.grads,
+                            &mut target,
+                        );
+                    }
+
+                    flush_tile(
+                        tile_color,
+                        out_x0,
+                        out_w,
+                        out_h,
+                        scale_u,
+                        unpremultiply,
+                        band,
+                        size_u,
                     );
                 }
+            };
 
-                flush_tile(
-                    tile_color,
-                    out_x0,
-                    out_w,
-                    out_h,
-                    scale_u,
-                    unpremultiply,
-                    band,
-                    size_u,
-                );
+        if let Some(pool) =
+            pool.filter(|p| p.max_threads() > 1 && tiles_y > 1 && setup.total_binned >= 256)
+        {
+            let workers = pool.max_threads().min(tiles_y);
+            let next_ty = AtomicUsize::new(0);
+            let total_out_len = out.len();
+            struct OutBuf(*mut u8, usize, usize);
+            // SAFETY: Each `ty` in `0..tiles_y` is claimed at most once via `fetch_add(1)`,
+            // giving each worker exclusive mutable access to `[ty * band_bytes .. end]`.
+            unsafe impl Sync for OutBuf {}
+            impl OutBuf {
+                #[allow(clippy::mut_from_ref)]
+                unsafe fn band(&self, ty: usize) -> &mut [u8] {
+                    let start = ty * self.2;
+                    let len = (self.1 - start).min(self.2);
+                    std::slice::from_raw_parts_mut(self.0.add(start), len)
+                }
             }
-        };
-
-    if let Some(pool) = pool.filter(|p| p.max_threads() > 1 && tiles_y > 1 && total_binned >= 256) {
-        let workers = pool.max_threads().min(tiles_y);
-        let next_ty = AtomicUsize::new(0);
-        let total_out_len = out.len();
-        struct OutBuf(*mut u8, usize, usize);
-        // SAFETY: Each `ty` in `0..tiles_y` is claimed at most once via `fetch_add(1)`,
-        // giving each worker exclusive mutable access to `[ty * band_bytes .. end]`.
-        unsafe impl Sync for OutBuf {}
-        impl OutBuf {
-            #[allow(clippy::mut_from_ref)]
-            unsafe fn band(&self, ty: usize) -> &mut [u8] {
-                let start = ty * self.2;
-                let len = (self.1 - start).min(self.2);
-                std::slice::from_raw_parts_mut(self.0.add(start), len)
-            }
-        }
-        let out_buf = OutBuf(out.as_mut_ptr(), total_out_len, band_bytes);
-        pool.run(workers, &|_worker_id| {
+            let out_buf = OutBuf(out.as_mut_ptr(), total_out_len, band_bytes);
+            pool.run(workers, &|_worker_id| {
+                let mut tile_color = Vec::with_capacity(tile_s * tile_s);
+                let mut tile_depth = Vec::with_capacity(tile_s * tile_s);
+                loop {
+                    let ty = next_ty.fetch_add(1, Ordering::Relaxed);
+                    if ty >= tiles_y {
+                        break;
+                    }
+                    let band = unsafe { out_buf.band(ty) };
+                    process_band(ty, band, &mut tile_color, &mut tile_depth);
+                }
+            });
+        } else {
             let mut tile_color = Vec::with_capacity(tile_s * tile_s);
             let mut tile_depth = Vec::with_capacity(tile_s * tile_s);
-            loop {
-                let ty = next_ty.fetch_add(1, Ordering::Relaxed);
-                if ty >= tiles_y {
+            for (ty, band) in out.chunks_mut(band_bytes).enumerate() {
+                if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let band = unsafe { out_buf.band(ty) };
                 process_band(ty, band, &mut tile_color, &mut tile_depth);
             }
-        });
-    } else {
-        let mut tile_color = Vec::with_capacity(tile_s * tile_s);
-        let mut tile_depth = Vec::with_capacity(tile_s * tile_s);
-        for (ty, band) in out.chunks_mut(band_bytes).enumerate() {
-            check(cancel)?;
-            process_band(ty, band, &mut tile_color, &mut tile_depth);
         }
-    }
+    });
 
     check(cancel)?;
     Ok(out)

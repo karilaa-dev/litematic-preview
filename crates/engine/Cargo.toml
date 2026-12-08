@@ -6,11 +6,11 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 blake3 = "1"
-fs2 = "0.4"
-lru = "0.16"
-tempfile = "3"
-litematic-render = { path = "../render" }
 litematic-core = { path = "../core" }
+litematic-render = { path = "../render", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

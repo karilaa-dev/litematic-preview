@@ -1,43 +1,86 @@
 //! A prepared pack contains only model/state JSON and a compact, fixed-tile RGBA atlas.
 //! No archive paths are extracted into the filesystem.
-use anyhow::{ensure, Context, Result};
-use image::{imageops, ImageReader};
-use serde::{Deserialize, Serialize};
+use anyhow::{bail, ensure, Context, Result};
+use flate2::read::DeflateDecoder;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     fs::File,
-    io::{Cursor, Read, Write},
+    io::Read,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
-use zip::ZipArchive;
+
+#[cfg(feature = "prepare-assets")]
+use {
+    flate2::{write::DeflateEncoder, Compression},
+    std::{
+        collections::BTreeSet,
+        fs::{self, OpenOptions},
+        io::{Cursor, ErrorKind, Write},
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    },
+    zip::ZipArchive,
+};
 
 pub(crate) const TILE: usize = 16;
 pub(crate) const WIDTH: usize = 1024;
 const PER_ROW: usize = WIDTH / TILE;
 const MAX_TILES: usize = 4096;
-const MAGIC: &[u8; 8] = b"LITEMAT1";
+const MAGIC_V1: &[u8; 8] = b"LITEMAT1";
+const MAGIC_V2: &[u8; 8] = b"LITEMAT2";
 const MAX_INDEX: usize = 32 << 20;
 const MAX_PACK: usize = MAX_INDEX + MAX_TILES * TILE * TILE * 4 + 44;
 type JsonFiles = BTreeMap<String, String>;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Deserialize)]
 pub(crate) struct Index {
     pub states: JsonFiles,
     pub models: JsonFiles,
     pub tiles: BTreeMap<String, u16>,
 }
 
-type Models = Mutex<lru::LruCache<litematic_core::BlockState, Arc<crate::model::Model>>>;
-type RawModels = Mutex<HashMap<String, Option<Arc<crate::model::RawModel>>>>;
-
-fn model_cache() -> Models {
-    Models::new(lru::LruCache::new(
-        std::num::NonZeroUsize::new(512).unwrap(),
-    ))
+pub(crate) struct ModelCache {
+    entries: HashMap<litematic_core::BlockState, (Arc<crate::model::Model>, u64)>,
+    tick: u64,
 }
+
+impl ModelCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    pub fn get(&mut self, key: &litematic_core::BlockState) -> Option<Arc<crate::model::Model>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick += 1;
+        entry.1 = self.tick;
+        Some(entry.0.clone())
+    }
+
+    pub fn put(&mut self, key: litematic_core::BlockState, val: Arc<crate::model::Model>) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= 512 {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick += 1;
+        self.entries.insert(key, (val, self.tick));
+    }
+}
+
+type Models = Mutex<ModelCache>;
+type RawModels = Mutex<HashMap<String, Option<Arc<crate::model::RawModel>>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -47,80 +90,256 @@ pub(crate) enum Alpha {
     Blend = 2,
 }
 
-pub(crate) enum PackIndex {
-    #[cfg(litematic_embedded_assets)]
-    Embedded {
-        pack: &'static [u8],
-        idx: &'static [u8],
-        states_off: usize,
-        states_len: usize,
-        models_off: usize,
-        models_len: usize,
-        tiles_off: usize,
-        tiles_len: usize,
+fn read_u16_le(b: &[u8], off: &mut usize) -> Result<u16> {
+    let end = off.checked_add(2).context("truncated pack")?;
+    let s = b.get(*off..end).context("truncated pack")?;
+    *off = end;
+    Ok(u16::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn read_u32_le(b: &[u8], off: &mut usize) -> Result<u32> {
+    let end = off.checked_add(4).context("truncated pack")?;
+    let s = b.get(*off..end).context("truncated pack")?;
+    *off = end;
+    Ok(u32::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn inflate_exact(compressed: &[u8], expected: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(expected);
+    DeflateDecoder::new(compressed)
+        .take(expected as u64 + 1)
+        .read_to_end(&mut out)
+        .context("corrupt compressed asset section")?;
+    ensure!(out.len() == expected, "unexpected inflated asset size");
+    Ok(out)
+}
+
+struct ChunkEntry {
+    first_key: Box<[u8]>,
+    raw_len: usize,
+    z_off: usize,
+    z_len: usize,
+    decoded: OnceLock<Box<[u8]>>,
+}
+
+struct ChunkedMap {
+    chunks: Vec<ChunkEntry>,
+}
+
+impl ChunkedMap {
+    fn parse(pack: &[u8], off: &mut usize) -> Result<Self> {
+        let count = usize::from(read_u16_le(pack, off)?);
+        let mut headers = Vec::with_capacity(count);
+        let mut total_raw = 0usize;
+        for _ in 0..count {
+            let klen = usize::from(read_u16_le(pack, off)?);
+            let kend = off.checked_add(klen).context("truncated chunk header")?;
+            let first_key = pack.get(*off..kend).context("truncated chunk key")?.into();
+            *off = kend;
+            let raw_len = read_u32_le(pack, off)? as usize;
+            let z_len = read_u32_le(pack, off)? as usize;
+            total_raw = total_raw.saturating_add(raw_len);
+            ensure!(
+                raw_len <= 4 << 20 && total_raw <= MAX_INDEX,
+                "asset chunk exceeds limit"
+            );
+            headers.push((first_key, raw_len, z_len));
+        }
+        let mut chunks = Vec::with_capacity(count);
+        for (first_key, raw_len, z_len) in headers {
+            let z_off = *off;
+            let z_end = z_off
+                .checked_add(z_len)
+                .context("truncated chunk payload")?;
+            ensure!(z_end <= pack.len(), "truncated chunk payload");
+            *off = z_end;
+            chunks.push(ChunkEntry {
+                first_key,
+                raw_len,
+                z_off,
+                z_len,
+                decoded: OnceLock::new(),
+            });
+        }
+        Ok(Self { chunks })
+    }
+
+    fn get(&self, pack: &[u8], key: &[u8]) -> Option<&str> {
+        if self.chunks.is_empty() {
+            return None;
+        }
+        let idx = match self
+            .chunks
+            .binary_search_by(|c| c.first_key.as_ref().cmp(key))
+        {
+            Ok(i) => i,
+            Err(0) => return None,
+            Err(i) => i - 1,
+        };
+        let chunk = &self.chunks[idx];
+        let buf = chunk.decoded.get_or_init(|| {
+            inflate_exact(&pack[chunk.z_off..chunk.z_off + chunk.z_len], chunk.raw_len)
+                .unwrap_or_default()
+                .into_boxed_slice()
+        });
+        let mut pos = 0usize;
+        while pos + 6 <= buf.len() {
+            let klen = u16::from_le_bytes(buf[pos..pos + 2].try_into().unwrap()) as usize;
+            let vlen = u32::from_le_bytes(buf[pos + 2..pos + 6].try_into().unwrap()) as usize;
+            pos += 6;
+            if pos + klen + vlen > buf.len() {
+                return None;
+            }
+            let k = &buf[pos..pos + klen];
+            let v = &buf[pos + klen..pos + klen + vlen];
+            pos += klen + vlen;
+            match k.cmp(key) {
+                std::cmp::Ordering::Equal => return std::str::from_utf8(v).ok(),
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        None
+    }
+}
+
+struct TileTable {
+    buf: Vec<u8>,
+    entries: Vec<(u32, u16, u16)>,
+}
+
+impl TileTable {
+    fn get(&self, key: &[u8]) -> Option<u16> {
+        self.entries
+            .binary_search_by(|&(off, len, _)| {
+                let s = off as usize;
+                self.buf[s..s + usize::from(len)].cmp(key)
+            })
+            .ok()
+            .map(|i| self.entries[i].2)
+    }
+}
+
+enum PackStore {
+    V2 {
+        pack: Cow<'static, [u8]>,
+        states: ChunkedMap,
+        models: ChunkedMap,
+        tiles: TileTable,
     },
     Dynamic(Index),
 }
 
-#[cfg(litematic_embedded_assets)]
-fn read_u32_le(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+struct PagedPixels {
+    pixels: Vec<u8>,
+    present: Vec<bool>,
+    all_decoded: bool,
 }
 
-#[cfg(litematic_embedded_assets)]
-fn binary_search_str<'a>(
-    pack: &'a [u8],
-    idx: &[u8],
-    base: usize,
-    len: usize,
-    key: &[u8],
-) -> Option<&'a [u8]> {
-    let mut lo = 0usize;
-    let mut hi = len;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let off = base + mid * 16;
-        let ko = read_u32_le(idx, off) as usize;
-        let kl = read_u32_le(idx, off + 4) as usize;
-        match pack[ko..ko + kl].cmp(key) {
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => {
-                let vo = read_u32_le(idx, off + 8) as usize;
-                let vl = read_u32_le(idx, off + 12) as usize;
-                return Some(&pack[vo..vo + vl]);
+enum Atlas {
+    Flat(Cow<'static, [u8]>),
+    Paged {
+        pack: Cow<'static, [u8]>,
+        tile_count: usize,
+        band_tiles: usize,
+        height: usize,
+        bands: Vec<(usize, usize)>,
+        decoded: Mutex<PagedPixels>,
+    },
+}
+
+impl Atlas {
+    fn height(&self) -> usize {
+        match self {
+            Self::Flat(px) => px.len() / (4 * WIDTH),
+            Self::Paged { height, .. } => *height,
+        }
+    }
+
+    fn decode_band(
+        pack: &[u8],
+        tile_count: usize,
+        band_tiles: usize,
+        bands: &[(usize, usize)],
+        band: usize,
+        out: &mut PagedPixels,
+    ) {
+        if out.present[band] {
+            return;
+        }
+        let t0 = band * band_tiles;
+        let count = (tile_count - t0).min(band_tiles);
+        let (z_off, z_len) = bands[band];
+        if let Ok(raw) = inflate_exact(&pack[z_off..z_off + z_len], count * TILE * TILE * 4) {
+            for k in 0..count {
+                let t = t0 + k;
+                let tr = t / PER_ROW;
+                let tc = t % PER_ROW;
+                let src_base = k * TILE * TILE * 4;
+                for y in 0..TILE {
+                    let dst = ((tr * TILE + y) * WIDTH + tc * TILE) * 4;
+                    let src = src_base + y * TILE * 4;
+                    out.pixels[dst..dst + TILE * 4].copy_from_slice(&raw[src..src + TILE * 4]);
+                }
+            }
+        }
+        out.present[band] = true;
+    }
+
+    fn ensure_tile(&self, tile: u16) {
+        let Self::Paged {
+            pack,
+            tile_count,
+            band_tiles,
+            bands,
+            decoded,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let t = usize::from(tile);
+        if t >= *tile_count {
+            return;
+        }
+        let band = t / *band_tiles;
+        let mut guard = decoded.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.present[band] {
+            Self::decode_band(pack, *tile_count, *band_tiles, bands, band, &mut guard);
+        }
+    }
+
+    fn with_pixels<R>(&self, all: bool, f: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Flat(px) => f(px),
+            Self::Paged {
+                pack,
+                tile_count,
+                band_tiles,
+                bands,
+                decoded,
+                ..
+            } => {
+                let mut guard = decoded.lock().unwrap_or_else(|e| e.into_inner());
+                if all && !guard.all_decoded {
+                    for band in 0..bands.len() {
+                        Self::decode_band(pack, *tile_count, *band_tiles, bands, band, &mut guard);
+                    }
+                    guard.all_decoded = true;
+                } else if !guard.present[0] {
+                    Self::decode_band(pack, *tile_count, *band_tiles, bands, 0, &mut guard);
+                }
+                f(&guard.pixels)
             }
         }
     }
-    None
-}
-
-#[cfg(litematic_embedded_assets)]
-fn binary_search_tile(pack: &[u8], idx: &[u8], base: usize, len: usize, key: &[u8]) -> Option<u16> {
-    let mut lo = 0usize;
-    let mut hi = len;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let off = base + mid * 12;
-        let ko = read_u32_le(idx, off) as usize;
-        let kl = read_u32_le(idx, off + 4) as usize;
-        match pack[ko..ko + kl].cmp(key) {
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => {
-                let tile = u16::from_le_bytes(idx[off + 8..off + 10].try_into().unwrap());
-                return Some(tile);
-            }
-        }
-    }
-    None
 }
 
 pub(crate) struct Assets {
     pub models: Models,
     pub raw_models: RawModels,
-    pub store: PackIndex,
-    pub pixels: Cow<'static, [u8]>,
+    store: PackStore,
+    atlas: Atlas,
     pub revision: Cow<'static, str>,
     pub alpha: Cow<'static, [u8]>,
 }
@@ -130,33 +349,10 @@ impl Assets {
         #[cfg(litematic_embedded_assets)]
         {
             static PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.pack"));
-            static IDX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.idx"));
-            let json_len = read_u32_le(PACK, 40) as usize;
-            let states_len = read_u32_le(IDX, 0) as usize;
-            let models_len = read_u32_le(IDX, 4) as usize;
-            let tiles_len = read_u32_le(IDX, 8) as usize;
-            let alpha_len = read_u32_le(IDX, 12) as usize;
-            let states_off = 16;
-            let models_off = states_off + states_len * 16;
-            let tiles_off = models_off + models_len * 16;
-            let alpha_off = tiles_off + tiles_len * 12;
-            Ok(Self {
-                models: model_cache(),
-                raw_models: Mutex::new(HashMap::new()),
-                store: PackIndex::Embedded {
-                    pack: PACK,
-                    idx: IDX,
-                    states_off,
-                    states_len,
-                    models_off,
-                    models_len,
-                    tiles_off,
-                    tiles_len,
-                },
-                pixels: Cow::Borrowed(&PACK[44 + json_len..]),
-                revision: Cow::Borrowed(crate::DEFAULT_ASSET_REVISION),
-                alpha: Cow::Borrowed(&IDX[alpha_off..alpha_off + alpha_len]),
-            })
+            Self::decode_pack(
+                Cow::Borrowed(PACK),
+                Some(Cow::Borrowed(crate::DEFAULT_ASSET_REVISION)),
+            )
         }
         #[cfg(not(litematic_embedded_assets))]
         {
@@ -169,10 +365,10 @@ impl Assets {
         static WHITE_ROW: [u8; WIDTH * TILE * 4] = [255; WIDTH * TILE * 4];
         static SOLID_ALPHA: [u8; PER_ROW] = [Alpha::Solid as u8; PER_ROW];
         Self {
-            models: model_cache(),
+            models: Mutex::new(ModelCache::new()),
             raw_models: Mutex::new(HashMap::new()),
-            store: PackIndex::Dynamic(Index::default()),
-            pixels: Cow::Borrowed(&WHITE_ROW),
+            store: PackStore::Dynamic(Index::default()),
+            atlas: Atlas::Flat(Cow::Borrowed(&WHITE_ROW)),
             revision: Cow::Borrowed("builtin-1"),
             alpha: Cow::Borrowed(&SOLID_ALPHA),
         }
@@ -181,23 +377,23 @@ impl Assets {
     #[cfg(test)]
     pub fn dynamic_index_mut(&mut self) -> &mut Index {
         match &mut self.store {
-            PackIndex::Dynamic(idx) => idx,
-            #[cfg(litematic_embedded_assets)]
-            PackIndex::Embedded { .. } => panic!("cannot mutate embedded asset pack"),
+            PackStore::Dynamic(idx) => idx,
+            PackStore::V2 { .. } => panic!("cannot mutate packed asset store"),
         }
     }
 
     #[cfg(all(test, litematic_embedded_assets))]
     pub fn has_entries(&self) -> bool {
         match &self.store {
-            #[cfg(litematic_embedded_assets)]
-            PackIndex::Embedded {
-                states_len,
-                models_len,
-                tiles_len,
+            PackStore::V2 {
+                states,
+                models,
+                tiles,
                 ..
-            } => *states_len > 0 || *models_len > 0 || *tiles_len > 0,
-            PackIndex::Dynamic(idx) => {
+            } => {
+                !states.chunks.is_empty() || !models.chunks.is_empty() || !tiles.entries.is_empty()
+            }
+            PackStore::Dynamic(idx) => {
                 !idx.models.is_empty() || !idx.tiles.is_empty() || !idx.states.is_empty()
             }
         }
@@ -205,58 +401,43 @@ impl Assets {
 
     #[inline]
     pub fn alpha_of(&self, tile: u16) -> Alpha {
-        match self.alpha[usize::from(tile)] {
+        match self.alpha.get(usize::from(tile)).copied().unwrap_or(0) {
             1 => Alpha::Cutout,
             2 => Alpha::Blend,
             _ => Alpha::Solid,
         }
     }
 
-    pub fn state_json(&self, name: &str) -> Option<Cow<'_, str>> {
+    pub fn atlas_height(&self) -> usize {
+        self.atlas.height()
+    }
+
+    pub fn ensure_tile(&self, tile: u16) {
+        self.atlas.ensure_tile(tile);
+    }
+
+    pub fn with_pixels<R>(&self, all: bool, f: impl FnOnce(&[u8]) -> R) -> R {
+        self.atlas.with_pixels(all, f)
+    }
+
+    pub fn state_json(&self, name: &str) -> Option<&str> {
         match &self.store {
-            #[cfg(litematic_embedded_assets)]
-            PackIndex::Embedded {
-                pack,
-                idx,
-                states_off,
-                states_len,
-                ..
-            } => {
-                let raw = binary_search_str(pack, idx, *states_off, *states_len, name.as_bytes())?;
-                serde_json::from_slice::<String>(raw).ok().map(Cow::Owned)
-            }
-            PackIndex::Dynamic(idx) => idx.states.get(name).map(|s| Cow::Borrowed(s.as_str())),
+            PackStore::V2 { pack, states, .. } => states.get(pack, name.as_bytes()),
+            PackStore::Dynamic(idx) => idx.states.get(name).map(String::as_str),
         }
     }
 
-    pub fn model_json(&self, id: &str) -> Option<Cow<'_, str>> {
+    pub fn model_json(&self, id: &str) -> Option<&str> {
         match &self.store {
-            #[cfg(litematic_embedded_assets)]
-            PackIndex::Embedded {
-                pack,
-                idx,
-                models_off,
-                models_len,
-                ..
-            } => {
-                let raw = binary_search_str(pack, idx, *models_off, *models_len, id.as_bytes())?;
-                serde_json::from_slice::<String>(raw).ok().map(Cow::Owned)
-            }
-            PackIndex::Dynamic(idx) => idx.models.get(id).map(|s| Cow::Borrowed(s.as_str())),
+            PackStore::V2 { pack, models, .. } => models.get(pack, id.as_bytes()),
+            PackStore::Dynamic(idx) => idx.models.get(id).map(String::as_str),
         }
     }
 
     pub fn tile_id(&self, name: &str) -> Option<u16> {
         match &self.store {
-            #[cfg(litematic_embedded_assets)]
-            PackIndex::Embedded {
-                pack,
-                idx,
-                tiles_off,
-                tiles_len,
-                ..
-            } => binary_search_tile(pack, idx, *tiles_off, *tiles_len, name.as_bytes()),
-            PackIndex::Dynamic(idx) => idx.tiles.get(name).copied(),
+            PackStore::V2 { tiles, .. } => tiles.get(name.as_bytes()),
+            PackStore::Dynamic(idx) => idx.tiles.get(name).copied(),
         }
     }
 
@@ -265,18 +446,123 @@ impl Assets {
         File::open(path)?
             .take((MAX_PACK + 1) as u64)
             .read_to_end(&mut bytes)?;
-        Self::decode(&bytes)
+        Self::decode_pack(Cow::Owned(bytes), None)
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    fn decode_pack(
+        bytes: Cow<'static, [u8]>,
+        verified_revision: Option<Cow<'static, str>>,
+    ) -> Result<Self> {
         ensure!(
-            bytes.len() <= MAX_PACK && bytes.get(..8) == Some(MAGIC),
+            bytes.len() <= MAX_PACK && bytes.len() >= 44,
             "invalid prepared assets"
         );
-        ensure!(bytes.len() >= 44, "short asset header");
-        let digest = Sha256::digest(&bytes[40..]);
-        ensure!(digest[..] == bytes[8..40], "asset checksum mismatch");
-        let revision = format!("{digest:x}");
+        let magic = &bytes[..8];
+        let revision = match verified_revision {
+            Some(rev) => rev,
+            None => {
+                let digest = Sha256::digest(&bytes[40..]);
+                ensure!(digest[..] == bytes[8..40], "asset checksum mismatch");
+                Cow::Owned(format!("{digest:x}"))
+            }
+        };
+        if magic == MAGIC_V2 {
+            Self::decode_v2(bytes, revision)
+        } else if magic == MAGIC_V1 {
+            Self::decode_v1(&bytes, revision)
+        } else {
+            bail!("invalid prepared assets")
+        }
+    }
+
+    fn decode_v2(pack: Cow<'static, [u8]>, revision: Cow<'static, str>) -> Result<Self> {
+        let mut off = 40usize;
+        let tile_count = usize::from(read_u16_le(&pack, &mut off)?);
+        let band_tiles = usize::from(read_u16_le(&pack, &mut off)?);
+        ensure!(
+            (1..=MAX_TILES).contains(&tile_count) && (1..=MAX_TILES).contains(&band_tiles),
+            "invalid atlas parameters"
+        );
+        let meta_raw_len = read_u32_le(&pack, &mut off)? as usize;
+        let meta_zlen = read_u32_le(&pack, &mut off)? as usize;
+        ensure!(meta_raw_len <= MAX_INDEX, "asset metadata exceeds limit");
+        let meta_end = off.checked_add(meta_zlen).context("truncated metadata")?;
+        ensure!(meta_end <= pack.len(), "truncated metadata");
+        let meta = inflate_exact(&pack[off..meta_end], meta_raw_len)?;
+        off = meta_end;
+
+        ensure!(meta.len() >= tile_count + 4, "corrupt metadata");
+        let alpha = meta[..tile_count].to_vec();
+        let mut moff = tile_count;
+        let tiles_len = read_u32_le(&meta, &mut moff)? as usize;
+        let mut entries = Vec::with_capacity(tiles_len);
+        for _ in 0..tiles_len {
+            let klen = read_u16_le(&meta, &mut moff)?;
+            let tid = read_u16_le(&meta, &mut moff)?;
+            ensure!(usize::from(tid) < tile_count, "invalid texture reference");
+            let kstart = moff;
+            let kend = moff
+                .checked_add(usize::from(klen))
+                .context("corrupt tile table")?;
+            ensure!(kend <= meta.len(), "corrupt tile table");
+            moff = kend;
+            entries.push((kstart as u32, klen, tid));
+        }
+        let tiles = TileTable { buf: meta, entries };
+
+        let states = ChunkedMap::parse(&pack, &mut off)?;
+        let models = ChunkedMap::parse(&pack, &mut off)?;
+
+        let num_bands = usize::from(read_u16_le(&pack, &mut off)?);
+        ensure!(
+            num_bands == tile_count.div_ceil(band_tiles),
+            "invalid atlas band count"
+        );
+        let mut zlens = Vec::with_capacity(num_bands);
+        for _ in 0..num_bands {
+            zlens.push(read_u32_le(&pack, &mut off)? as usize);
+        }
+        let mut bands = Vec::with_capacity(num_bands);
+        for zlen in zlens {
+            let z_off = off;
+            let z_end = z_off.checked_add(zlen).context("truncated atlas band")?;
+            ensure!(z_end <= pack.len(), "truncated atlas band");
+            off = z_end;
+            bands.push((z_off, zlen));
+        }
+
+        let tile_rows = tile_count.div_ceil(PER_ROW);
+        let height = tile_rows * TILE;
+        let pixels = vec![0u8; tile_rows * WIDTH * TILE * 4];
+        let present = vec![false; num_bands];
+        let atlas = Atlas::Paged {
+            pack: pack.clone(),
+            tile_count,
+            band_tiles,
+            height,
+            bands,
+            decoded: Mutex::new(PagedPixels {
+                pixels,
+                present,
+                all_decoded: false,
+            }),
+        };
+        Ok(Self {
+            models: Mutex::new(ModelCache::new()),
+            raw_models: Mutex::new(HashMap::new()),
+            store: PackStore::V2 {
+                pack,
+                states,
+                models,
+                tiles,
+            },
+            atlas,
+            revision,
+            alpha: Cow::Owned(alpha),
+        })
+    }
+
+    fn decode_v1(bytes: &[u8], revision: Cow<'static, str>) -> Result<Self> {
         let len = u32::from_le_bytes(
             bytes
                 .get(40..44)
@@ -312,8 +598,8 @@ impl Assets {
                     }
                     let start = row_base + tc * TILE * 4;
                     let slice = &pixels[start..start + TILE * 4];
-                    for x in 0..TILE {
-                        let av = slice[x * 4 + 3];
+                    for px in slice.as_chunks::<4>().0 {
+                        let av = px[3];
                         if av != 0 && av != 255 {
                             *a = Alpha::Blend as u8;
                             break;
@@ -325,11 +611,11 @@ impl Assets {
             }
         }
         Ok(Self {
-            models: model_cache(),
+            models: Mutex::new(ModelCache::new()),
             raw_models: Mutex::new(HashMap::new()),
-            store: PackIndex::Dynamic(index),
-            pixels: Cow::Owned(pixels.to_vec()),
-            revision: Cow::Owned(revision),
+            store: PackStore::Dynamic(index),
+            atlas: Atlas::Flat(Cow::Owned(pixels.to_vec())),
+            revision,
             alpha: Cow::Owned(alpha),
         })
     }
@@ -337,7 +623,7 @@ impl Assets {
     #[inline]
     pub fn uv(&self, tile: u16, uv: [f32; 2]) -> [f32; 2] {
         let t = tile as usize;
-        let height = self.pixels.len() / (4 * WIDTH);
+        let height = self.atlas_height();
         // Half-texel inset prevents sampling a neighbouring tile at a face edge.
         [
             ((t % PER_ROW * TILE) as f32 + 0.5 + uv[0].clamp(0., 16.) * (15. / 16.)) / WIDTH as f32,
@@ -351,179 +637,359 @@ impl Assets {
 pub fn asset_revision(path: &Path) -> Result<String> {
     let mut header = [0u8; 40];
     File::open(path)?.read_exact(&mut header)?;
-    ensure!(&header[..8] == MAGIC, "invalid prepared assets");
+    ensure!(
+        &header[..8] == MAGIC_V2 || &header[..8] == MAGIC_V1,
+        "invalid prepared assets"
+    );
     Ok(header[8..].iter().map(|x| format!("{x:02x}")).collect())
 }
 
-// Read by archive name only. Referenced names never become filesystem paths.
-fn resource(
-    zip: &mut ZipArchive<File>,
-    key: &str,
-    dir: &str,
-    suffix: &str,
-    total: &mut usize,
-) -> Result<Option<Vec<u8>>> {
-    let (ns, path) = key.split_once(':').context("invalid resource identifier")?;
-    let path = format!("assets/{ns}/{dir}/{path}.{suffix}");
-    let Some(i) = zip.index_for_name(&path) else {
-        return Ok(None);
-    };
-    let mut f = zip.by_index(i)?;
-    let limit = if suffix == "png" { 4 << 20 } else { 512 << 10 };
-    ensure!(f.size() <= limit, "resource {key} exceeds limit");
-    let mut buf = Vec::new();
-    (&mut f).take(limit + 1).read_to_end(&mut buf)?;
-    ensure!(buf.len() <= limit as usize, "resource {key} exceeds limit");
-    *total += buf.len();
-    ensure!(*total <= 128 << 20, "expanded assets exceed limit");
-    Ok(Some(buf))
+#[cfg(feature = "prepare-assets")]
+mod import {
+    use super::*;
+
+    const BAND_TILES: usize = 8;
+    const CHUNK_TARGET: usize = 8 * 1024;
+
+    struct TempGuard(Option<PathBuf>);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    fn create_temp(dir: &Path) -> Result<(TempGuard, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".assets-{pid}-{id}.tmp"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((TempGuard(Some(path)), file)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("could not allocate temporary asset pack")
+    }
+
+    fn deflate_best(data: &[u8]) -> Result<Vec<u8>> {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(data)?;
+        Ok(enc.finish()?)
+    }
+
+    fn write_chunked_map(out: &mut Vec<u8>, items: &BTreeMap<String, String>) -> Result<()> {
+        let mut chunks: Vec<(&[u8], usize, Vec<u8>)> = Vec::new();
+        let mut cur = Vec::new();
+        let mut first_key: Option<&[u8]> = None;
+        for (k, v) in items {
+            let kb = k.as_bytes();
+            let vb = v.as_bytes();
+            let entry_len = 6 + kb.len() + vb.len();
+            if !cur.is_empty() && cur.len() + entry_len > CHUNK_TARGET {
+                let z = deflate_best(&cur)?;
+                chunks.push((first_key.take().unwrap(), cur.len(), z));
+                cur.clear();
+            }
+            if first_key.is_none() {
+                first_key = Some(kb);
+            }
+            cur.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+            cur.extend_from_slice(&(vb.len() as u32).to_le_bytes());
+            cur.extend_from_slice(kb);
+            cur.extend_from_slice(vb);
+        }
+        if !cur.is_empty() {
+            let z = deflate_best(&cur)?;
+            chunks.push((first_key.unwrap(), cur.len(), z));
+        }
+        ensure!(chunks.len() <= u16::MAX as usize, "too many asset chunks");
+        out.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
+        for (fk, raw_len, z) in &chunks {
+            out.extend_from_slice(&(fk.len() as u16).to_le_bytes());
+            out.extend_from_slice(fk);
+            out.extend_from_slice(&(*raw_len as u32).to_le_bytes());
+            out.extend_from_slice(&(z.len() as u32).to_le_bytes());
+        }
+        for (_, _, z) in chunks {
+            out.extend_from_slice(&z);
+        }
+        Ok(())
+    }
+
+    // Read by archive name only. Referenced names never become filesystem paths.
+    fn resource(
+        zip: &mut ZipArchive<File>,
+        key: &str,
+        dir: &str,
+        suffix: &str,
+        total: &mut usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let (ns, path) = key.split_once(':').context("invalid resource identifier")?;
+        let path = format!("assets/{ns}/{dir}/{path}.{suffix}");
+        let Some(i) = zip.index_for_name(&path) else {
+            return Ok(None);
+        };
+        let mut f = zip.by_index(i)?;
+        let limit = if suffix == "png" { 4 << 20 } else { 512 << 10 };
+        ensure!(f.size() <= limit, "resource {key} exceeds limit");
+        let mut buf = Vec::new();
+        (&mut f).take(limit + 1).read_to_end(&mut buf)?;
+        ensure!(buf.len() <= limit as usize, "resource {key} exceeds limit");
+        *total += buf.len();
+        ensure!(*total <= 128 << 20, "expanded assets exceed limit");
+        Ok(Some(buf))
+    }
+
+    fn collect_refs(doc: &serde_json::Value, field: &str, out: &mut BTreeSet<String>) {
+        match doc {
+            serde_json::Value::Object(obj) => {
+                for (k, v) in obj {
+                    if k == field {
+                        if let Some(s) =
+                            v.as_str().filter(|s| s.len() <= 512 && !s.starts_with('#'))
+                        {
+                            out.insert(crate::model::namespace(s));
+                        }
+                    } else {
+                        collect_refs(v, field, out);
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for v in a {
+                    collect_refs(v, field, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn strip_model_json(mut doc: serde_json::Value) -> String {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.retain(|k, _| matches!(k.as_str(), "parent" | "textures" | "elements"));
+        }
+        serde_json::to_string(&doc).unwrap_or_default()
+    }
+
+    fn decode_png_tile(buf: &[u8], key: &str) -> Result<([u8; TILE * TILE * 4], u8)> {
+        let mut decoder = png::Decoder::new(Cursor::new(buf));
+        decoder.set_limits(png::Limits { bytes: 32 << 20 });
+        decoder.set_transformations(
+            png::Transformations::EXPAND
+                | png::Transformations::STRIP_16
+                | png::Transformations::ALPHA,
+        );
+        let mut reader = decoder.read_info()?;
+        let info = reader.info();
+        let (w, h) = (info.width, info.height);
+        ensure!(
+            w > 0 && h > 0 && w <= 2048 && h <= 8192 && u64::from(w) * u64::from(h) <= 4_194_304,
+            "texture {key} exceeds pixel limit"
+        );
+        let buf_size = reader.output_buffer_size().context("oversized PNG")?;
+        let mut raw = vec![0u8; buf_size];
+        let frame = reader.next_frame(&mut raw)?;
+        let stride = frame.line_size;
+        let bpp = match frame.color_type {
+            png::ColorType::Rgba => 4usize,
+            png::ColorType::GrayscaleAlpha => 2usize,
+            other => bail!("unsupported PNG color type {other:?}"),
+        };
+        let fw = w as usize;
+        let fh = h.min(w) as usize;
+        let mut tile = [0u8; TILE * TILE * 4];
+        let mut alpha = Alpha::Solid as u8;
+        for y in 0..TILE {
+            let sy = (y * fh / TILE).min(fh - 1);
+            let row = &raw[sy * stride..];
+            for x in 0..TILE {
+                let sx = (x * fw / TILE).min(fw - 1);
+                let dst = (y * TILE + x) * 4;
+                let px = if bpp == 4 {
+                    [
+                        row[sx * 4],
+                        row[sx * 4 + 1],
+                        row[sx * 4 + 2],
+                        row[sx * 4 + 3],
+                    ]
+                } else {
+                    let l = row[sx * 2];
+                    [l, l, l, row[sx * 2 + 1]]
+                };
+                tile[dst..dst + 4].copy_from_slice(&px);
+                let av = px[3];
+                if av != 0 && av != 255 {
+                    alpha = Alpha::Blend as u8;
+                } else if av == 0 && alpha == Alpha::Solid as u8 {
+                    alpha = Alpha::Cutout as u8;
+                }
+            }
+        }
+        Ok((tile, alpha))
+    }
+
+    /// Prepare a Minecraft Java client JAR or ZIP resource pack at its normal assets/ root.
+    pub fn prepare_assets(source: &Path, destination: &Path) -> Result<()> {
+        let file = File::open(source)?;
+        ensure!(
+            file.metadata()?.len() <= 512 << 20,
+            "asset archive exceeds 512 MiB"
+        );
+        let mut zip = ZipArchive::new(file)?;
+        ensure!(zip.len() <= 100_000, "too many archive entries");
+
+        let mut states_map = BTreeMap::new();
+        let mut models_map = BTreeMap::new();
+        let mut tiles_map = BTreeMap::new();
+        let mut tile_pixels = vec![[255u8; TILE * TILE * 4]];
+        let mut alpha = vec![Alpha::Solid as u8];
+        let mut total = 0;
+
+        let mut states = BTreeSet::new();
+        let mut models = BTreeSet::new();
+        let mut textures = BTreeSet::new();
+        for name in zip.file_names() {
+            let Some((ns, path)) = name.strip_prefix("assets/").and_then(|p| p.split_once('/'))
+            else {
+                continue;
+            };
+            ensure!(name.len() <= 1024, "oversized resource identifier");
+            if let Some(p) = path
+                .strip_prefix("blockstates/")
+                .and_then(|s| s.strip_suffix(".json"))
+            {
+                states.insert(format!("{ns}:{p}"));
+            } else if let Some(p) = path
+                .strip_prefix("models/")
+                .and_then(|s| s.strip_suffix(".json"))
+                .filter(|s| s.starts_with("block/"))
+            {
+                models.insert(format!("{ns}:{p}"));
+            } else if let Some(p) = path
+                .strip_prefix("textures/")
+                .and_then(|s| s.strip_suffix(".png"))
+                .filter(|s| s.starts_with("block/"))
+            {
+                textures.insert(format!("{ns}:{p}"));
+            }
+        }
+        for key in states {
+            if let Some(buf) = resource(&mut zip, &key, "blockstates", "json", &mut total)? {
+                let raw = String::from_utf8(buf)?;
+                let compact = match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(doc) => {
+                        collect_refs(&doc, "model", &mut models);
+                        serde_json::to_string(&doc)?
+                    }
+                    Err(_) => raw,
+                };
+                states_map.insert(key, compact);
+            }
+        }
+        while let Some(key) = models.pop_first() {
+            if models_map.contains_key(&key) {
+                continue;
+            }
+            if let Some(buf) = resource(&mut zip, &key, "models", "json", &mut total)? {
+                let raw = String::from_utf8(buf)?;
+                let compact = match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(doc) => {
+                        if let Some(p) = doc["parent"].as_str().filter(|s| s.len() <= 512) {
+                            models.insert(crate::model::namespace(p));
+                        }
+                        if let Some(map) = doc["textures"].as_object() {
+                            for p in map
+                                .values()
+                                .filter_map(|x| x.as_str())
+                                .filter(|s| s.len() <= 512 && !s.starts_with('#'))
+                            {
+                                textures.insert(crate::model::namespace(p));
+                            }
+                        }
+                        collect_refs(&doc["elements"], "texture", &mut textures);
+                        strip_model_json(doc)
+                    }
+                    Err(_) => raw,
+                };
+                models_map.insert(key, compact);
+            }
+        }
+        for key in textures {
+            if let Some(buf) = resource(&mut zip, &key, "textures", "png", &mut total)? {
+                let tile_id = tile_pixels.len();
+                ensure!(tile_id < MAX_TILES, "too many textures");
+                let (tile, tile_alpha) = decode_png_tile(&buf, &key)?;
+                tile_pixels.push(tile);
+                alpha.push(tile_alpha);
+                tiles_map.insert(key, tile_id as u16);
+            }
+        }
+        ensure!(
+            !states_map.is_empty() || !models_map.is_empty() || tile_pixels.len() > 1,
+            "archive contains no block assets"
+        );
+
+        let tile_count = tile_pixels.len();
+        let mut meta = Vec::with_capacity(tile_count + 4 + tiles_map.len() * 36);
+        meta.extend_from_slice(&alpha);
+        meta.extend_from_slice(&(tiles_map.len() as u32).to_le_bytes());
+        for (k, tid) in &tiles_map {
+            let kb = k.as_bytes();
+            ensure!(kb.len() <= u16::MAX as usize, "oversized tile key");
+            meta.extend_from_slice(&(kb.len() as u16).to_le_bytes());
+            meta.extend_from_slice(&tid.to_le_bytes());
+            meta.extend_from_slice(kb);
+        }
+        ensure!(meta.len() <= MAX_INDEX, "asset metadata exceeds limit");
+        let meta_z = deflate_best(&meta)?;
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(tile_count as u16).to_le_bytes());
+        payload.extend_from_slice(&(BAND_TILES as u16).to_le_bytes());
+        payload.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&(meta_z.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&meta_z);
+
+        write_chunked_map(&mut payload, &states_map)?;
+        write_chunked_map(&mut payload, &models_map)?;
+
+        let mut z_bands = Vec::with_capacity(tile_count.div_ceil(BAND_TILES));
+        for group in tile_pixels.chunks(BAND_TILES) {
+            let mut raw = Vec::with_capacity(group.len() * TILE * TILE * 4);
+            for tile in group {
+                raw.extend_from_slice(tile);
+            }
+            z_bands.push(deflate_best(&raw)?);
+        }
+        payload.extend_from_slice(&(z_bands.len() as u16).to_le_bytes());
+        for band in &z_bands {
+            payload.extend_from_slice(&(band.len() as u32).to_le_bytes());
+        }
+        for band in z_bands {
+            payload.extend_from_slice(&band);
+        }
+        ensure!(payload.len() + 40 <= MAX_PACK, "asset pack exceeds limit");
+
+        let dir = destination
+            .parent()
+            .filter(|x| !x.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        let (mut tmp, mut file) = create_temp(dir)?;
+        file.write_all(MAGIC_V2)?;
+        file.write_all(&Sha256::digest(&payload))?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(tmp.0.as_ref().unwrap(), destination)?;
+        tmp.0 = None;
+        Ok(())
+    }
 }
 
-fn collect_refs(doc: &serde_json::Value, field: &str, out: &mut BTreeSet<String>) {
-    match doc {
-        serde_json::Value::Object(obj) => {
-            for (k, v) in obj {
-                if k == field {
-                    if let Some(s) = v.as_str().filter(|s| s.len() <= 512 && !s.starts_with('#')) {
-                        out.insert(crate::model::namespace(s));
-                    }
-                } else {
-                    collect_refs(v, field, out)
-                }
-            }
-        }
-        serde_json::Value::Array(a) => {
-            for v in a {
-                collect_refs(v, field, out)
-            }
-        }
-        _ => {}
-    }
-}
-/// Prepare a Minecraft Java client JAR or ZIP resource pack at its normal assets/ root.
-pub fn prepare_assets(source: &Path, destination: &Path) -> Result<()> {
-    let file = File::open(source)?;
-    ensure!(
-        file.metadata()?.len() <= 512 << 20,
-        "asset archive exceeds 512 MiB"
-    );
-    let mut zip = ZipArchive::new(file)?;
-    ensure!(zip.len() <= 100_000, "too many archive entries");
-    let mut index = Index::default();
-    let mut pixels = vec![255; WIDTH * TILE * 4];
-    let mut tile = 1;
-    let mut total = 0;
-    let mut states = BTreeSet::new();
-    let mut models = BTreeSet::new();
-    let mut textures = BTreeSet::new();
-    for name in zip.file_names() {
-        let Some((ns, path)) = name.strip_prefix("assets/").and_then(|p| p.split_once('/')) else {
-            continue;
-        };
-        ensure!(name.len() <= 1024, "oversized resource identifier");
-        if let Some(p) = path
-            .strip_prefix("blockstates/")
-            .and_then(|s| s.strip_suffix(".json"))
-        {
-            states.insert(format!("{ns}:{p}"));
-        } else if let Some(p) = path
-            .strip_prefix("models/")
-            .and_then(|s| s.strip_suffix(".json"))
-            .filter(|s| s.starts_with("block/"))
-        {
-            models.insert(format!("{ns}:{p}"));
-        } else if let Some(p) = path
-            .strip_prefix("textures/")
-            .and_then(|s| s.strip_suffix(".png"))
-            .filter(|s| s.starts_with("block/"))
-        {
-            textures.insert(format!("{ns}:{p}"));
-        }
-    }
-    for key in states {
-        if let Some(buf) = resource(&mut zip, &key, "blockstates", "json", &mut total)? {
-            let raw = String::from_utf8(buf)?;
-            if let Ok(doc) = serde_json::from_str(&raw) {
-                collect_refs(&doc, "model", &mut models)
-            }
-            index.states.insert(key, raw);
-        }
-    }
-    while let Some(key) = models.pop_first() {
-        if index.models.contains_key(&key) {
-            continue;
-        }
-        if let Some(buf) = resource(&mut zip, &key, "models", "json", &mut total)? {
-            let raw = String::from_utf8(buf)?;
-            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(p) = doc["parent"].as_str().filter(|s| s.len() <= 512) {
-                    models.insert(crate::model::namespace(p));
-                }
-                if let Some(map) = doc["textures"].as_object() {
-                    for p in map
-                        .values()
-                        .filter_map(|x| x.as_str())
-                        .filter(|s| s.len() <= 512 && !s.starts_with('#'))
-                    {
-                        textures.insert(crate::model::namespace(p));
-                    }
-                }
-                collect_refs(&doc["elements"], "texture", &mut textures);
-            }
-            index.models.insert(key, raw);
-        }
-    }
-    for key in textures {
-        if let Some(buf) = resource(&mut zip, &key, "textures", "png", &mut total)? {
-            ensure!(tile < MAX_TILES, "too many textures");
-            let reader = || ImageReader::with_format(Cursor::new(&buf), image::ImageFormat::Png);
-            let (w, h) = reader().into_dimensions()?;
-            ensure!(
-                w > 0
-                    && h > 0
-                    && w <= 2048
-                    && h <= 8192
-                    && u64::from(w) * u64::from(h) <= 4_194_304,
-                "texture {key} exceeds pixel limit"
-            );
-            let img = reader().decode()?.to_rgba8();
-            let frame = imageops::crop_imm(&img, 0, 0, w, h.min(w));
-            let scaled = imageops::resize(&frame.to_image(), 16, 16, imageops::FilterType::Nearest);
-            let base = (tile / PER_ROW) * WIDTH * TILE + (tile % PER_ROW) * TILE;
-            pixels.resize((tile / PER_ROW + 1) * WIDTH * TILE * 4, 255);
-            for y in 0..TILE {
-                pixels[(base + y * WIDTH) * 4..(base + y * WIDTH + TILE) * 4]
-                    .copy_from_slice(&scaled.as_raw()[y * 64..(y + 1) * 64]);
-            }
-            index.tiles.insert(key, tile as u16);
-            tile += 1;
-        }
-    }
-    ensure!(
-        !index.states.is_empty() || !index.models.is_empty() || tile > 1,
-        "archive contains no block assets"
-    );
-    let json = serde_json::to_vec(&index)?;
-    ensure!(json.len() <= MAX_INDEX, "asset index exceeds limit");
-    let dir = destination
-        .parent()
-        .filter(|x| !x.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(MAGIC)?;
-    let len = (json.len() as u32).to_le_bytes();
-    tmp.write_all(
-        &Sha256::new()
-            .chain_update(len)
-            .chain_update(&json)
-            .chain_update(&pixels)
-            .finalize(),
-    )?;
-    tmp.write_all(&len)?;
-    tmp.write_all(&json)?;
-    tmp.write_all(&pixels)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(destination)?;
-    Ok(())
-}
+#[cfg(feature = "prepare-assets")]
+pub use import::prepare_assets;

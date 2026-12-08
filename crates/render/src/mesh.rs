@@ -115,6 +115,7 @@ fn prepare_model(model: &Model, assets: &Assets) -> PreparedModel {
         if face.normal.dot(EYE) <= 0.0001 {
             continue;
         }
+        assets.ensure_tile(face.tile);
         let light = 0.58 + 0.42 * face.normal.dot(LIGHT_DIR).max(0.);
         let shadow_light = light * 0.88;
         let mut lit_color = face.color;
@@ -213,6 +214,15 @@ fn resolve_palette(
     Ok((models, opaque))
 }
 
+#[inline(always)]
+fn record_state(state: u32, seen: &mut [bool], used_order: &mut Vec<u32>) {
+    let su = state as usize;
+    if su < seen.len() && !seen[su] {
+        seen[su] = true;
+        used_order.push(state);
+    }
+}
+
 #[inline]
 fn overlaps(a: &Region, b: &Region) -> bool {
     (0..3).all(|i| {
@@ -263,115 +273,73 @@ fn scan_single_region(
     palette_len: usize,
     cancel: &AtomicBool,
 ) -> Result<SingleRegionScan> {
-    let sx = r.size[0] as usize;
-    let sy = r.size[1] as usize;
-    let sz = r.size[2] as usize;
+    let [sx, sy, sz] = r.size.map(|n| n as usize);
     let mut occupied = 0usize;
-    let mut lo = [usize::MAX; 3];
-    let mut hi = [0usize; 3];
+    let (mut lo_x, mut lo_y, mut lo_z) = (usize::MAX, usize::MAX, usize::MAX);
+    let (mut hi_x, mut hi_y, mut hi_z) = (0usize, 0usize, 0usize);
     let mut seen = vec![false; palette_len];
     let mut used_order = Vec::new();
 
-    match &r.blocks {
-        Blocks::U8(data) => {
-            for y in 0..sy {
-                if y & 7 == 0 {
-                    check(cancel)?;
-                }
-                let y_base = y * sz * sx;
-                for z in 0..sz {
-                    let row = &data[y_base + z * sx..][..sx];
+    let mut hit_x = |x: usize, s: u32, row_hit: &mut bool| {
+        if !*row_hit {
+            *row_hit = true;
+            lo_x = lo_x.min(x);
+        }
+        hi_x = hi_x.max(x);
+        occupied += 1;
+        record_state(s, &mut seen, &mut used_order);
+    };
+
+    for y in 0..sy {
+        if y & 7 == 0 {
+            check(cancel)?;
+        }
+        let y_base = y * sz * sx;
+        for z in 0..sz {
+            let start = y_base + z * sx;
+            let mut row_hit = false;
+            match &r.blocks {
+                Blocks::U8(data) => {
+                    let row = &data[start..start + sx];
                     let mut x = 0usize;
-                    let mut row_hit = false;
-                    // Skip 8 air voxels at once using 64-bit word checks.
                     while x + 8 <= sx {
-                        let word = u64::from_ne_bytes(row[x..x + 8].try_into().unwrap());
-                        if word != 0 {
+                        if u64::from_ne_bytes(row[x..x + 8].try_into().unwrap()) != 0 {
                             for dx in 0..8 {
                                 let s = row[x + dx];
                                 if s != 0 {
-                                    let cx = x + dx;
-                                    if !row_hit {
-                                        row_hit = true;
-                                        lo[0] = lo[0].min(cx);
-                                    }
-                                    hi[0] = hi[0].max(cx);
-                                    occupied += 1;
-                                    let su = usize::from(s);
-                                    if su < seen.len() && !seen[su] {
-                                        seen[su] = true;
-                                        used_order.push(u32::from(s));
-                                    }
+                                    hit_x(x + dx, u32::from(s), &mut row_hit);
                                 }
                             }
                         }
                         x += 8;
                     }
-                    while x < sx {
-                        let s = row[x];
+                    for (dx, &s) in row[x..].iter().enumerate() {
                         if s != 0 {
-                            if !row_hit {
-                                row_hit = true;
-                                lo[0] = lo[0].min(x);
-                            }
-                            hi[0] = hi[0].max(x);
-                            occupied += 1;
-                            let su = usize::from(s);
-                            if su < seen.len() && !seen[su] {
-                                seen[su] = true;
-                                used_order.push(u32::from(s));
-                            }
+                            hit_x(x + dx, u32::from(s), &mut row_hit);
                         }
-                        x += 1;
                     }
-                    if row_hit {
-                        lo[1] = lo[1].min(y);
-                        hi[1] = y;
-                        lo[2] = lo[2].min(z);
-                        hi[2] = hi[2].max(z);
+                }
+                Blocks::U16(data) => {
+                    for (x, &s) in data[start..start + sx].iter().enumerate() {
+                        if s != 0 {
+                            hit_x(x, u32::from(s), &mut row_hit);
+                        }
                     }
                 }
             }
-        }
-        Blocks::U16(data) => {
-            for y in 0..sy {
-                if y & 7 == 0 {
-                    check(cancel)?;
-                }
-                let y_base = y * sz * sx;
-                for z in 0..sz {
-                    let row = &data[y_base + z * sx..][..sx];
-                    let mut row_hit = false;
-                    for (x, &s) in row.iter().enumerate() {
-                        if s != 0 {
-                            if !row_hit {
-                                row_hit = true;
-                                lo[0] = lo[0].min(x);
-                            }
-                            hi[0] = hi[0].max(x);
-                            occupied += 1;
-                            let su = usize::from(s);
-                            if su < seen.len() && !seen[su] {
-                                seen[su] = true;
-                                used_order.push(u32::from(s));
-                            }
-                        }
-                    }
-                    if row_hit {
-                        lo[1] = lo[1].min(y);
-                        hi[1] = y;
-                        lo[2] = lo[2].min(z);
-                        hi[2] = hi[2].max(z);
-                    }
-                }
+            if row_hit {
+                lo_y = lo_y.min(y);
+                hi_y = y;
+                lo_z = lo_z.min(z);
+                hi_z = hi_z.max(z);
             }
         }
     }
 
     Ok(SingleRegionScan {
         occupied,
-        lo,
-        hi,
+        lo: [lo_x, lo_y, lo_z],
+        hi: [hi_x, hi_y, hi_z],
         used_order,
     })
 }
@@ -403,23 +371,23 @@ fn build_single_region(
         let (palette, opaque) = resolve_palette(scene, assets, &scan.used_order, cancel)?;
         let sx = r.size[0] as usize;
         let plane = sx * r.size[2] as usize;
-        let gx = scan.hi[0] - scan.lo[0] + 1;
-        let gy = scan.hi[1] - scan.lo[1] + 1;
-        let gz = scan.hi[2] - scan.lo[2] + 1;
-        let grid = match &r.blocks {
-            Blocks::U8(v) => DenseGrid::U8(v),
-            Blocks::U16(v) => DenseGrid::U16(v),
-        };
+        let dims = [
+            scan.hi[0] - scan.lo[0] + 1,
+            scan.hi[1] - scan.lo[1] + 1,
+            scan.hi[2] - scan.lo[2] + 1,
+        ];
         if let Some(mesh) = mesh_dense_grid(
-            grid,
-            sx,
-            plane,
-            scan.lo,
-            [gx, gy, gz],
-            min,
-            min,
-            max,
-            1,
+            &DenseGridView {
+                grid: DenseGrid::from_blocks(&r.blocks),
+                full_sx: sx,
+                full_plane: plane,
+                offset: scan.lo,
+                dims,
+                cell_min: min,
+                min,
+                max,
+                stride: 1,
+            },
             &palette,
             &opaque,
             quality,
@@ -429,8 +397,7 @@ fn build_single_region(
         }
     }
 
-    // Need stride >= 2: skip strides that cannot possibly fit `scan.occupied` cells
-    // (each stride^3 coarse cell holds at most stride^3 fine voxels).
+    // Skip strides that cannot fit `scan.occupied` cells (each stride^3 cell holds <= stride^3 voxels).
     let mut stride = 2i64;
     while scan.occupied > budget.saturating_mul((stride * stride * stride) as usize) {
         stride *= 2;
@@ -439,35 +406,34 @@ fn build_single_region(
         check(cancel)?;
         let cell_min = min.div_euclid(I64Vec3::splat(stride));
         let cell_max = (max - I64Vec3::ONE).div_euclid(I64Vec3::splat(stride));
-        let gx = (cell_max.x - cell_min.x + 1) as usize;
-        let gy = (cell_max.y - cell_min.y + 1) as usize;
-        let gz = (cell_max.z - cell_min.z + 1) as usize;
+        let dims = [
+            (cell_max.x - cell_min.x + 1) as usize,
+            (cell_max.y - cell_min.y + 1) as usize,
+            (cell_max.z - cell_min.z + 1) as usize,
+        ];
 
         if let Some((grid, used_order)) = downsample_single_region(
             r,
             cell_min,
-            [gx, gy, gz],
+            dims,
             stride,
             budget,
             scene.palette.len(),
             cancel,
         )? {
             let (palette, opaque) = resolve_palette(scene, assets, &used_order, cancel)?;
-            let plane = gx * gz;
-            let dense = match &grid {
-                Blocks::U8(v) => DenseGrid::U8(v),
-                Blocks::U16(v) => DenseGrid::U16(v),
-            };
             if let Some(mesh) = mesh_dense_grid(
-                dense,
-                gx,
-                plane,
-                [0, 0, 0],
-                [gx, gy, gz],
-                cell_min,
-                min,
-                max,
-                stride,
+                &DenseGridView {
+                    grid: DenseGrid::from_blocks(&grid),
+                    full_sx: dims[0],
+                    full_plane: dims[0] * dims[2],
+                    offset: [0, 0, 0],
+                    dims,
+                    cell_min,
+                    min,
+                    max,
+                    stride,
+                },
                 &palette,
                 &opaque,
                 quality,
@@ -480,6 +446,99 @@ fn build_single_region(
     }
 }
 
+/// Fast 2x2x2 interior downsample matching ascending `(y, z, x)` strict `>` on `(x + y + z)`.
+#[inline(always)]
+fn best_2x2x2_u8(data: &[u8], base: usize, sx: usize, plane: usize) -> u8 {
+    let s = data[base + plane + sx + 1];
+    if s != 0 {
+        return s;
+    }
+    let r00 = u16::from_ne_bytes([data[base], data[base + 1]]);
+    let r01 = u16::from_ne_bytes([data[base + sx], data[base + sx + 1]]);
+    let r10 = u16::from_ne_bytes([data[base + plane], data[base + plane + 1]]);
+    let r11 = u16::from_ne_bytes([data[base + plane + sx], data[base + plane + sx + 1]]);
+    if (r00 | r01 | r10 | r11) == 0 {
+        return 0;
+    }
+    for off in [sx + 1, plane + 1, plane + sx, 1, sx, plane, 0] {
+        let s = data[base + off];
+        if s != 0 {
+            return s;
+        }
+    }
+    0
+}
+
+#[inline(always)]
+fn best_subbox_u8(
+    data: &[u8],
+    sx: usize,
+    plane: usize,
+    x: (usize, usize),
+    y: (usize, usize),
+    z: (usize, usize),
+) -> u8 {
+    let top = data[(y.1 - 1) * plane + (z.1 - 1) * sx + (x.1 - 1)];
+    if top != 0 {
+        return top;
+    }
+    let mut best = 0u8;
+    let mut best_sum = -1isize;
+    let sub_len = x.1 - x.0;
+    for ly in y.0..y.1 {
+        let yb = ly * plane;
+        for lz in z.0..z.1 {
+            let row = &data[yb + lz * sx + x.0..][..sub_len];
+            if sub_len == 4 && u32::from_ne_bytes(row.try_into().unwrap()) == 0 {
+                continue;
+            }
+            for (dx, &s) in row.iter().enumerate() {
+                if s != 0 {
+                    let sum = (x.0 + dx + ly + lz) as isize;
+                    if sum > best_sum {
+                        best_sum = sum;
+                        best = s;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+#[inline(always)]
+fn best_subbox_u16(
+    data: &[u16],
+    sx: usize,
+    plane: usize,
+    x: (usize, usize),
+    y: (usize, usize),
+    z: (usize, usize),
+) -> u16 {
+    let top = data[(y.1 - 1) * plane + (z.1 - 1) * sx + (x.1 - 1)];
+    if top != 0 {
+        return top;
+    }
+    let mut best = 0u16;
+    let mut best_sum = -1isize;
+    for ly in y.0..y.1 {
+        let yb = ly * plane;
+        for lz in z.0..z.1 {
+            let row = &data[yb + lz * sx + x.0..yb + lz * sx + x.1];
+            for (dx, &s) in row.iter().enumerate() {
+                if s != 0 {
+                    let sum = (x.0 + dx + ly + lz) as isize;
+                    if sum > best_sum {
+                        best_sum = sum;
+                        best = s;
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
 fn downsample_single_region(
     r: &Region,
     cell_min: I64Vec3,
@@ -490,254 +549,48 @@ fn downsample_single_region(
     cancel: &AtomicBool,
 ) -> Result<Option<(Blocks, Vec<u32>)>> {
     let [gx, gy, gz] = dims;
-    let sx = r.size[0] as usize;
-    let sy = r.size[1] as usize;
-    let sz = r.size[2] as usize;
+    let [sx, sy, sz] = r.size.map(|n| n as usize);
     let plane = sx * sz;
-    let rmin = [
-        i64::from(r.min[0]),
-        i64::from(r.min[1]),
-        i64::from(r.min[2]),
-    ];
+    let rmin = r.min.map(i64::from);
     let mut occupied = 0usize;
     let mut seen = vec![false; palette_len];
     let mut used_order = Vec::new();
 
-    if stride == 2 {
-        // Check the 8 sub-voxels in descending (dx+dy+dz) order, ties broken by ascending (dy, dz, dx).
-        // That matches original strict `>` update in ascending (y, z, x) order bit-for-bit.
-        match &r.blocks {
-            Blocks::U8(data) => {
-                let mut grid = vec![0u8; gx * gy * gz];
-                for cy in 0..gy {
-                    if cy & 3 == 0 {
-                        check(cancel)?;
-                    }
-                    let wy0 = (cell_min.y + cy as i64) * 2 - rmin[1];
-                    let ly0 = wy0.max(0) as usize;
-                    let ly1 = (wy0 + 2).min(sy as i64) as usize;
-                    let full_y = wy0 >= 0 && wy0 + 2 <= sy as i64;
-                    let gy_off = cy * gz * gx;
-                    for cz in 0..gz {
-                        let wz0 = (cell_min.z + cz as i64) * 2 - rmin[2];
-                        let lz0 = wz0.max(0) as usize;
-                        let lz1 = (wz0 + 2).min(sz as i64) as usize;
-                        let full_yz = full_y && wz0 >= 0 && wz0 + 2 <= sz as i64;
-                        let gz_off = gy_off + cz * gx;
-                        for cx in 0..gx {
-                            let wx0 = (cell_min.x + cx as i64) * 2 - rmin[0];
-                            let winner = if full_yz && wx0 >= 0 && wx0 + 2 <= sx as i64 {
-                                let base =
-                                    (wy0 as usize) * plane + (wz0 as usize) * sx + wx0 as usize;
-                                let s = data[base + plane + sx + 1];
-                                if s != 0 {
-                                    s
-                                } else {
-                                    let r00 = u16::from_ne_bytes([data[base], data[base + 1]]);
-                                    let r01 =
-                                        u16::from_ne_bytes([data[base + sx], data[base + sx + 1]]);
-                                    let r10 = u16::from_ne_bytes([
-                                        data[base + plane],
-                                        data[base + plane + 1],
-                                    ]);
-                                    let r11 = u16::from_ne_bytes([
-                                        data[base + plane + sx],
-                                        data[base + plane + sx + 1],
-                                    ]);
-                                    if (r00 | r01 | r10 | r11) == 0 {
-                                        0
-                                    } else {
-                                        let s = data[base + sx + 1];
-                                        if s != 0 {
-                                            s
-                                        } else {
-                                            let s = data[base + plane + 1];
-                                            if s != 0 {
-                                                s
-                                            } else {
-                                                let s = data[base + plane + sx];
-                                                if s != 0 {
-                                                    s
-                                                } else {
-                                                    let s = data[base + 1];
-                                                    if s != 0 {
-                                                        s
-                                                    } else {
-                                                        let s = data[base + sx];
-                                                        if s != 0 {
-                                                            s
-                                                        } else {
-                                                            let s = data[base + plane];
-                                                            if s != 0 {
-                                                                s
-                                                            } else {
-                                                                data[base]
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                let lx0 = wx0.max(0) as usize;
-                                let lx1 = (wx0 + 2).min(sx as i64) as usize;
-                                let mut best = 0u8;
-                                let mut best_sum = -1isize;
-                                for ly in ly0..ly1 {
-                                    let yb = ly * plane;
-                                    for lz in lz0..lz1 {
-                                        let zb = yb + lz * sx;
-                                        for lx in lx0..lx1 {
-                                            let s = data[zb + lx];
-                                            if s != 0 {
-                                                let sum = (lx + ly + lz) as isize;
-                                                if sum > best_sum {
-                                                    best_sum = sum;
-                                                    best = s;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                best
-                            };
-                            if winner != 0 {
-                                occupied += 1;
-                                if occupied > budget {
-                                    return Ok(None);
-                                }
-                                grid[gz_off + cx] = winner;
-                                let su = usize::from(winner);
-                                if su < seen.len() && !seen[su] {
-                                    seen[su] = true;
-                                    used_order.push(u32::from(winner));
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(Some((Blocks::U8(grid), used_order)));
-            }
-            Blocks::U16(data) => {
-                let mut grid = vec![0u16; gx * gy * gz];
-                for cy in 0..gy {
-                    if cy & 3 == 0 {
-                        check(cancel)?;
-                    }
-                    let wy0 = (cell_min.y + cy as i64) * 2 - rmin[1];
-                    let ly0 = wy0.max(0) as usize;
-                    let ly1 = (wy0 + 2).min(sy as i64) as usize;
-                    let gy_off = cy * gz * gx;
-                    for cz in 0..gz {
-                        let wz0 = (cell_min.z + cz as i64) * 2 - rmin[2];
-                        let lz0 = wz0.max(0) as usize;
-                        let lz1 = (wz0 + 2).min(sz as i64) as usize;
-                        let gz_off = gy_off + cz * gx;
-                        for cx in 0..gx {
-                            let wx0 = (cell_min.x + cx as i64) * 2 - rmin[0];
-                            let lx0 = wx0.max(0) as usize;
-                            let lx1 = (wx0 + 2).min(sx as i64) as usize;
-                            let mut best = 0u16;
-                            let mut best_sum = -1isize;
-                            for ly in ly0..ly1 {
-                                let yb = ly * plane;
-                                for lz in lz0..lz1 {
-                                    let zb = yb + lz * sx;
-                                    for lx in lx0..lx1 {
-                                        let s = data[zb + lx];
-                                        if s != 0 {
-                                            let sum = (lx + ly + lz) as isize;
-                                            if sum > best_sum {
-                                                best_sum = sum;
-                                                best = s;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if best != 0 {
-                                occupied += 1;
-                                if occupied > budget {
-                                    return Ok(None);
-                                }
-                                grid[gz_off + cx] = best;
-                                let su = usize::from(best);
-                                if su < seen.len() && !seen[su] {
-                                    seen[su] = true;
-                                    used_order.push(u32::from(best));
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(Some((Blocks::U16(grid), used_order)));
-            }
-        }
-    }
-
-    // General stride >= 4: iterate each coarse cell's sub-box.
     match &r.blocks {
         Blocks::U8(data) => {
             let mut grid = vec![0u8; gx * gy * gz];
             for cy in 0..gy {
-                check(cancel)?;
+                if stride > 2 || cy & 3 == 0 {
+                    check(cancel)?;
+                }
                 let wy0 = (cell_min.y + cy as i64) * stride - rmin[1];
                 let ly0 = wy0.max(0) as usize;
                 let ly1 = (wy0 + stride).min(sy as i64) as usize;
+                let full_y = stride == 2 && wy0 >= 0 && wy0 + 2 <= sy as i64;
                 let gy_off = cy * gz * gx;
                 for cz in 0..gz {
                     let wz0 = (cell_min.z + cz as i64) * stride - rmin[2];
                     let lz0 = wz0.max(0) as usize;
                     let lz1 = (wz0 + stride).min(sz as i64) as usize;
+                    let full_yz = full_y && wz0 >= 0 && wz0 + 2 <= sz as i64;
                     let gz_off = gy_off + cz * gx;
                     for cx in 0..gx {
                         let wx0 = (cell_min.x + cx as i64) * stride - rmin[0];
-                        let lx0 = wx0.max(0) as usize;
-                        let lx1 = (wx0 + stride).min(sx as i64) as usize;
-                        // (lx1-1, ly1-1, lz1-1) has the unique maximum (x+y+z) in this cell.
-                        let top = data[(ly1 - 1) * plane + (lz1 - 1) * sx + (lx1 - 1)];
-                        let best = if top != 0 {
-                            top
+                        let winner = if full_yz && wx0 >= 0 && wx0 + 2 <= sx as i64 {
+                            let base = (wy0 as usize) * plane + (wz0 as usize) * sx + wx0 as usize;
+                            best_2x2x2_u8(data, base, sx, plane)
                         } else {
-                            let mut best = 0u8;
-                            let mut best_sum = -1isize;
-                            let sub_len = lx1 - lx0;
-                            for ly in ly0..ly1 {
-                                let yb = ly * plane;
-                                for lz in lz0..lz1 {
-                                    let row = &data[yb + lz * sx + lx0..][..sub_len];
-                                    // Fast skip 4-byte air sub-rows (common for stride=4).
-                                    if sub_len == 4
-                                        && u32::from_ne_bytes(row.try_into().unwrap()) == 0
-                                    {
-                                        continue;
-                                    }
-                                    for (dx, &s) in row.iter().enumerate() {
-                                        if s != 0 {
-                                            let sum = (lx0 + dx + ly + lz) as isize;
-                                            if sum > best_sum {
-                                                best_sum = sum;
-                                                best = s;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            best
+                            let lx0 = wx0.max(0) as usize;
+                            let lx1 = (wx0 + stride).min(sx as i64) as usize;
+                            best_subbox_u8(data, sx, plane, (lx0, lx1), (ly0, ly1), (lz0, lz1))
                         };
-                        if best != 0 {
+                        if winner != 0 {
                             occupied += 1;
                             if occupied > budget {
                                 return Ok(None);
                             }
-                            grid[gz_off + cx] = best;
-                            let su = usize::from(best);
-                            if su < seen.len() && !seen[su] {
-                                seen[su] = true;
-                                used_order.push(u32::from(best));
-                            }
+                            grid[gz_off + cx] = winner;
+                            record_state(u32::from(winner), &mut seen, &mut used_order);
                         }
                     }
                 }
@@ -747,7 +600,9 @@ fn downsample_single_region(
         Blocks::U16(data) => {
             let mut grid = vec![0u16; gx * gy * gz];
             for cy in 0..gy {
-                check(cancel)?;
+                if stride > 2 || cy & 3 == 0 {
+                    check(cancel)?;
+                }
                 let wy0 = (cell_min.y + cy as i64) * stride - rmin[1];
                 let ly0 = wy0.max(0) as usize;
                 let ly1 = (wy0 + stride).min(sy as i64) as usize;
@@ -761,35 +616,15 @@ fn downsample_single_region(
                         let wx0 = (cell_min.x + cx as i64) * stride - rmin[0];
                         let lx0 = wx0.max(0) as usize;
                         let lx1 = (wx0 + stride).min(sx as i64) as usize;
-                        let mut best = 0u16;
-                        let mut best_sum = -1isize;
-                        for ly in ly0..ly1 {
-                            let yb = ly * plane;
-                            for lz in lz0..lz1 {
-                                let zb = yb + lz * sx;
-                                for lx in lx0..lx1 {
-                                    let s = data[zb + lx];
-                                    if s != 0 {
-                                        let sum = (lx + ly + lz) as isize;
-                                        if sum > best_sum {
-                                            best_sum = sum;
-                                            best = s;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if best != 0 {
+                        let winner =
+                            best_subbox_u16(data, sx, plane, (lx0, lx1), (ly0, ly1), (lz0, lz1));
+                        if winner != 0 {
                             occupied += 1;
                             if occupied > budget {
                                 return Ok(None);
                             }
-                            grid[gz_off + cx] = best;
-                            let su = usize::from(best);
-                            if su < seen.len() && !seen[su] {
-                                seen[su] = true;
-                                used_order.push(u32::from(best));
-                            }
+                            grid[gz_off + cx] = winner;
+                            record_state(u32::from(winner), &mut seen, &mut used_order);
                         }
                     }
                 }
@@ -805,7 +640,14 @@ enum DenseGrid<'a> {
     U16(&'a [u16]),
 }
 
-impl DenseGrid<'_> {
+impl<'a> DenseGrid<'a> {
+    fn from_blocks(blocks: &'a Blocks) -> Self {
+        match blocks {
+            Blocks::U8(v) => Self::U8(v),
+            Blocks::U16(v) => Self::U16(v),
+        }
+    }
+
     #[inline(always)]
     fn get(&self, idx: usize) -> usize {
         match self {
@@ -815,9 +657,8 @@ impl DenseGrid<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mesh_dense_grid(
-    grid: DenseGrid<'_>,
+struct DenseGridView<'a> {
+    grid: DenseGrid<'a>,
     full_sx: usize,
     full_plane: usize,
     offset: [usize; 3],
@@ -826,17 +667,170 @@ fn mesh_dense_grid(
     min: I64Vec3,
     max: I64Vec3,
     stride: i64,
+}
+
+struct MeshBuilder {
+    vertices: Vec<Vertex>,
+    solid_indices: Vec<u32>,
+    cutout_bases: Vec<u32>,
+    glass: Vec<(f32, u32)>,
+    screen_min: Vec2,
+    screen_max: Vec2,
+}
+
+impl MeshBuilder {
+    fn with_capacity(est_quads: usize) -> Self {
+        Self {
+            vertices: Vec::with_capacity(est_quads * 4),
+            solid_indices: Vec::with_capacity(est_quads * 6),
+            cutout_bases: Vec::new(),
+            glass: Vec::new(),
+            screen_min: Vec2::splat(f32::INFINITY),
+            screen_max: Vec2::splat(f32::NEG_INFINITY),
+        }
+    }
+
+    #[inline(always)]
+    fn push_face_full(
+        &mut self,
+        face: &PreparedFace,
+        base_proj: [f64; 3],
+        stride_f: f64,
+        inv_depth_span: f64,
+        has_above: bool,
+    ) -> bool {
+        if self.vertices.len() / 4 >= MAX_QUADS {
+            return false;
+        }
+        let [base_sx, base_sy, base_eye] = base_proj;
+        let base = self.vertices.len() as u32;
+        let mut depth = 0.0f32;
+        for k in 0..4 {
+            let sx = (base_sx + face.dx_screen[k] * stride_f) as f32;
+            let sy = (base_sy + face.dy_screen[k] * stride_f) as f32;
+            let screen = Vec2::new(sx, sy);
+            self.screen_min = self.screen_min.min(screen);
+            self.screen_max = self.screen_max.max(screen);
+            let z = (0.5 - (base_eye + face.dz_eye[k] * stride_f) * inv_depth_span)
+                .clamp(0.00001, 0.99999) as f32;
+            depth += z;
+            let color = if has_above && (face.low_y_mask & (1 << k)) != 0 {
+                face.shadow_color
+            } else {
+                face.lit_color
+            };
+            self.vertices.push(Vertex {
+                p: [sx, sy, z],
+                uv: face.uv[k],
+                color,
+            });
+        }
+        self.push_layer(face.layer, base, depth);
+        true
+    }
+
+    #[inline(always)]
+    fn push_face_scaled(
+        &mut self,
+        face: &PreparedFace,
+        base_local: DVec3,
+        scale: DVec3,
+        inv_depth_span: f64,
+        has_above: bool,
+    ) -> bool {
+        if self.vertices.len() / 4 >= MAX_QUADS {
+            return false;
+        }
+        let base = self.vertices.len() as u32;
+        let mut depth = 0.0f32;
+        for k in 0..4 {
+            let local = base_local + face.points[k].as_dvec3() * scale;
+            let sx = local.dot(RIGHT) as f32;
+            let sy = local.dot(UP) as f32;
+            let screen = Vec2::new(sx, sy);
+            self.screen_min = self.screen_min.min(screen);
+            self.screen_max = self.screen_max.max(screen);
+            let z = (0.5 - local.dot(EYE_D) * inv_depth_span).clamp(0.00001, 0.99999) as f32;
+            depth += z;
+            let color = if has_above && (face.low_y_mask & (1 << k)) != 0 {
+                face.shadow_color
+            } else {
+                face.lit_color
+            };
+            self.vertices.push(Vertex {
+                p: [sx, sy, z],
+                uv: face.uv[k],
+                color,
+            });
+        }
+        self.push_layer(face.layer, base, depth);
+        true
+    }
+
+    #[inline(always)]
+    fn push_layer(&mut self, layer: u8, base: u32, depth: f32) {
+        match layer {
+            LAYER_SOLID => quad(&mut self.solid_indices, base),
+            LAYER_CUTOUT => self.cutout_bases.push(base),
+            _ => self.glass.push((depth, base)),
+        }
+    }
+
+    fn finish(mut self, cancel: &AtomicBool) -> Result<Mesh> {
+        if !self.vertices.is_empty() {
+            let mid = (self.screen_min + self.screen_max) * 0.5;
+            let span = (self.screen_max - self.screen_min).max_element();
+            let scale = 2. * crate::FRAME_FILL / span.max(f32::EPSILON);
+            for chunk in self.vertices.chunks_mut(4096) {
+                check(cancel)?;
+                for v in chunk {
+                    v.p[0] = (v.p[0] - mid.x) * scale;
+                    v.p[1] = (v.p[1] - mid.y) * scale;
+                }
+            }
+        }
+        let solid_indices = self.solid_indices.len() as u32;
+        if !self.cutout_bases.is_empty() {
+            self.solid_indices
+                .reserve(self.cutout_bases.len() * 6 + self.glass.len() * 6);
+            for b in self.cutout_bases {
+                quad(&mut self.solid_indices, b);
+            }
+        }
+        let opaque_indices = self.solid_indices.len() as u32;
+        if !self.glass.is_empty() {
+            self.solid_indices.reserve(self.glass.len() * 6);
+            self.glass.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, b) in self.glass {
+                quad(&mut self.solid_indices, b);
+            }
+        }
+        ensure!(
+            self.solid_indices.len() < u32::MAX as usize,
+            "mesh too large"
+        );
+        Ok(Mesh {
+            vertices: self.vertices,
+            indices: self.solid_indices,
+            solid_indices,
+            opaque_indices,
+        })
+    }
+}
+
+fn mesh_dense_grid(
+    view: &DenseGridView<'_>,
     palette: &[Option<PreparedModel>],
     opaque_cube: &[bool],
     quality: Quality,
     cancel: &AtomicBool,
 ) -> Result<Option<Mesh>> {
-    let [x0, y0, z0] = offset;
-    let [gx, gy, gz] = dims;
-    let span = (max - min).as_dvec3();
-    let center = min.as_dvec3() + span * 0.5;
+    let [x0, y0, z0] = view.offset;
+    let [gx, gy, gz] = view.dims;
+    let span = (view.max - view.min).as_dvec3();
+    let center = view.min.as_dvec3() + span * 0.5;
     let inv_depth_span = (span.dot(EYE_D) + 4.).recip();
-    let stride_f = stride as f64;
+    let stride_f = view.stride as f64;
     let detailed = quality == Quality::Detailed;
 
     let du_stride = gx + gy;
@@ -849,44 +843,35 @@ fn mesh_dense_grid(
         Vec::new()
     };
 
-    let mut vertices: Vec<Vertex> =
-        Vec::with_capacity((gx * gy + gy * gz + gx * gz).min(32_768) * 4);
-    let mut solid_indices: Vec<u32> = Vec::with_capacity(vertices.capacity() / 4 * 6);
-    let mut cutout_bases: Vec<u32> = Vec::new();
-    let mut glass: Vec<(f32, u32)> = Vec::new();
-    let mut screen_min = Vec2::splat(f32::INFINITY);
-    let mut screen_max = Vec2::splat(f32::NEG_INFINITY);
+    let mut out = MeshBuilder::with_capacity((gx * gy + gy * gz + gx * gz).min(32_768));
 
     // Sweep front-to-back relative to EYE = (+1, +1, +1) for diagonal occlusion & Early-Z.
     for ly in (0..gy).rev() {
         check(cancel)?;
-        let cell_y = cell_min.y + ly as i64;
-        let wy_lo = cell_y * stride;
-        let orig_y = wy_lo.max(min.y);
-        let scale_y = (wy_lo + stride).min(max.y) - orig_y;
-        let full_y = scale_y == stride;
+        let wy_lo = (view.cell_min.y + ly as i64) * view.stride;
+        let orig_y = wy_lo.max(view.min.y);
+        let scale_y = (wy_lo + view.stride).min(view.max.y) - orig_y;
+        let full_y = scale_y == view.stride;
         let by = orig_y as f64 - center.y;
-        let y_off = (y0 + ly) * full_plane;
+        let y_off = (y0 + ly) * view.full_plane;
         let has_yp = ly + 1 < gy;
         let has_yn = ly > 0;
         let diag_y_shift = (gy - 1) - ly;
 
         for lz in (0..gz).rev() {
-            let cell_z = cell_min.z + lz as i64;
-            let wz_lo = cell_z * stride;
-            let orig_z = wz_lo.max(min.z);
-            let scale_z = (wz_lo + stride).min(max.z) - orig_z;
-            let full_yz = full_y && scale_z == stride;
+            let wz_lo = (view.cell_min.z + lz as i64) * view.stride;
+            let orig_z = wz_lo.max(view.min.z);
+            let scale_z = (wz_lo + view.stride).min(view.max.z) - orig_z;
+            let full_yz = full_y && scale_z == view.stride;
             let bz = orig_z as f64 - center.z;
-            let row_off = y_off + (z0 + lz) * full_sx + x0;
+            let row_off = y_off + (z0 + lz) * view.full_sx + x0;
             let has_zp = lz + 1 < gz;
             let has_zn = lz > 0;
             let diag_row = (lz + diag_y_shift) * du_stride + diag_y_shift;
 
             let mut lx = gx;
             while lx > 0 {
-                // Skip 8 consecutive air voxels at once on compact U8 grids.
-                if let DenseGrid::U8(bytes) = grid {
+                if let DenseGrid::U8(bytes) = view.grid {
                     if lx >= 8
                         && u64::from_ne_bytes(
                             bytes[row_off + lx - 8..row_off + lx].try_into().unwrap(),
@@ -898,7 +883,7 @@ fn mesh_dense_grid(
                 }
                 lx -= 1;
                 let idx = row_off + lx;
-                let state = grid.get(idx);
+                let state = view.grid.get(idx);
                 if state == 0 {
                     continue;
                 }
@@ -909,24 +894,23 @@ fn mesh_dense_grid(
                 if use_diag && pm.within_unit_cube && diag_occ[diag_idx] {
                     continue;
                 }
-                let cell_x = cell_min.x + lx as i64;
-                let wx_lo = cell_x * stride;
-                let orig_x = wx_lo.max(min.x);
-                let scale_x = (wx_lo + stride).min(max.x) - orig_x;
-                let full_cell = full_yz && scale_x == stride;
+                let wx_lo = (view.cell_min.x + lx as i64) * view.stride;
+                let orig_x = wx_lo.max(view.min.x);
+                let scale_x = (wx_lo + view.stride).min(view.max.x) - orig_x;
+                let full_cell = full_yz && scale_x == view.stride;
 
                 if use_diag && pm.opaque_cube && full_cell {
                     diag_occ[diag_idx] = true;
                 }
 
-                let occ_xp = lx + 1 < gx && opaque_cube[grid.get(idx + 1)];
-                let occ_yp = has_yp && opaque_cube[grid.get(idx + full_plane)];
-                let occ_zp = has_zp && opaque_cube[grid.get(idx + full_sx)];
+                let occ_xp = lx + 1 < gx && opaque_cube[view.grid.get(idx + 1)];
+                let occ_yp = has_yp && opaque_cube[view.grid.get(idx + view.full_plane)];
+                let occ_zp = has_zp && opaque_cube[view.grid.get(idx + view.full_sx)];
                 if pm.all_cull_pos && occ_xp && occ_yp && occ_zp {
                     continue;
                 }
 
-                let has_above = detailed && has_yp && grid.get(idx + full_plane) != 0;
+                let has_above = detailed && has_yp && view.grid.get(idx + view.full_plane) != 0;
                 let bx = orig_x as f64 - center.x;
                 let base_sx = bx * RIGHT.x + bz * RIGHT.z;
                 let base_sy = bx * UP.x + by * UP.y + bz * UP.z;
@@ -937,130 +921,40 @@ fn mesh_dense_grid(
                         CULL_PX => occ_xp,
                         CULL_PY => occ_yp,
                         CULL_PZ => occ_zp,
-                        CULL_NX => lx > 0 && opaque_cube[grid.get(idx - 1)],
-                        CULL_NY => has_yn && opaque_cube[grid.get(idx - full_plane)],
-                        CULL_NZ => has_zn && opaque_cube[grid.get(idx - full_sx)],
+                        CULL_NX => lx > 0 && opaque_cube[view.grid.get(idx - 1)],
+                        CULL_NY => has_yn && opaque_cube[view.grid.get(idx - view.full_plane)],
+                        CULL_NZ => has_zn && opaque_cube[view.grid.get(idx - view.full_sx)],
                         _ => false,
                     };
                     if culled {
                         continue;
                     }
-                    if vertices.len() / 4 >= MAX_QUADS {
-                        return Ok(None);
-                    }
-                    let base = vertices.len() as u32;
-                    let mut depth = 0.0f32;
-                    if full_cell {
-                        for k in 0..4 {
-                            let sx = (base_sx + face.dx_screen[k] * stride_f) as f32;
-                            let sy = (base_sy + face.dy_screen[k] * stride_f) as f32;
-                            let screen = Vec2::new(sx, sy);
-                            screen_min = screen_min.min(screen);
-                            screen_max = screen_max.max(screen);
-                            let z = (0.5 - (base_eye + face.dz_eye[k] * stride_f) * inv_depth_span)
-                                .clamp(0.00001, 0.99999) as f32;
-                            depth += z;
-                            let color = if has_above && (face.low_y_mask & (1 << k)) != 0 {
-                                face.shadow_color
-                            } else {
-                                face.lit_color
-                            };
-                            vertices.push(Vertex {
-                                p: [sx, sy, z],
-                                uv: face.uv[k],
-                                color,
-                            });
-                        }
+                    let ok = if full_cell {
+                        out.push_face_full(
+                            face,
+                            [base_sx, base_sy, base_eye],
+                            stride_f,
+                            inv_depth_span,
+                            has_above,
+                        )
                     } else {
-                        let scale = DVec3::new(scale_x as f64, scale_y as f64, scale_z as f64);
-                        let base_local = DVec3::new(bx, by, bz);
-                        for k in 0..4 {
-                            let local = base_local + face.points[k].as_dvec3() * scale;
-                            let sx = local.dot(RIGHT) as f32;
-                            let sy = local.dot(UP) as f32;
-                            let screen = Vec2::new(sx, sy);
-                            screen_min = screen_min.min(screen);
-                            screen_max = screen_max.max(screen);
-                            let z = (0.5 - local.dot(EYE_D) * inv_depth_span)
-                                .clamp(0.00001, 0.99999) as f32;
-                            depth += z;
-                            let color = if has_above && (face.low_y_mask & (1 << k)) != 0 {
-                                face.shadow_color
-                            } else {
-                                face.lit_color
-                            };
-                            vertices.push(Vertex {
-                                p: [sx, sy, z],
-                                uv: face.uv[k],
-                                color,
-                            });
-                        }
-                    }
-                    match face.layer {
-                        LAYER_SOLID => quad(&mut solid_indices, base),
-                        LAYER_CUTOUT => cutout_bases.push(base),
-                        _ => glass.push((depth, base)),
+                        out.push_face_scaled(
+                            face,
+                            DVec3::new(bx, by, bz),
+                            DVec3::new(scale_x as f64, scale_y as f64, scale_z as f64),
+                            inv_depth_span,
+                            has_above,
+                        )
+                    };
+                    if !ok {
+                        return Ok(None);
                     }
                 }
             }
         }
     }
 
-    finalize_mesh(
-        vertices,
-        solid_indices,
-        cutout_bases,
-        glass,
-        screen_min,
-        screen_max,
-        cancel,
-    )
-    .map(Some)
-}
-
-fn finalize_mesh(
-    mut vertices: Vec<Vertex>,
-    mut indices: Vec<u32>,
-    cutout_bases: Vec<u32>,
-    mut glass: Vec<(f32, u32)>,
-    screen_min: Vec2,
-    screen_max: Vec2,
-    cancel: &AtomicBool,
-) -> Result<Mesh> {
-    if !vertices.is_empty() {
-        let mid = (screen_min + screen_max) * 0.5;
-        let span = (screen_max - screen_min).max_element();
-        let scale = 2. * crate::FRAME_FILL / span.max(f32::EPSILON);
-        for chunk in vertices.chunks_mut(4096) {
-            check(cancel)?;
-            for v in chunk {
-                v.p[0] = (v.p[0] - mid.x) * scale;
-                v.p[1] = (v.p[1] - mid.y) * scale;
-            }
-        }
-    }
-    let solid_indices = indices.len() as u32;
-    if !cutout_bases.is_empty() {
-        indices.reserve(cutout_bases.len() * 6 + glass.len() * 6);
-        for b in cutout_bases {
-            quad(&mut indices, b);
-        }
-    }
-    let opaque_indices = indices.len() as u32;
-    if !glass.is_empty() {
-        indices.reserve(glass.len() * 6);
-        glass.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, b) in glass {
-            quad(&mut indices, b);
-        }
-    }
-    ensure!(indices.len() < u32::MAX as usize, "mesh too large");
-    Ok(Mesh {
-        vertices,
-        indices,
-        solid_indices,
-        opaque_indices,
-    })
+    out.finish(cancel).map(Some)
 }
 
 fn build_multi_region(
@@ -1070,7 +964,6 @@ fn build_multi_region(
     budget: usize,
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
-    // Compute overlap masks once (not per stride attempt!) and enforce overlap_budget.
     let mut overlap_budget = 64_000_000usize;
     let mut active_regions: Vec<(usize, Vec<bool>)> = Vec::with_capacity(scene.regions.len());
     let mut min = I64Vec3::splat(i64::MAX);
@@ -1092,8 +985,7 @@ fn build_multi_region(
         }) {
             continue;
         }
-        let sx = r.size[0] as usize;
-        let sz = r.size[2] as usize;
+        let [sx, sy, sz] = r.size.map(|n| n as usize);
         let mut covered = if later.is_empty() {
             Vec::new()
         } else {
@@ -1121,7 +1013,6 @@ fn build_multi_region(
                 }
             }
         }
-        let sy = r.size[1] as usize;
         for y in 0..sy {
             if y & 15 == 0 {
                 check(cancel)?;
@@ -1131,8 +1022,7 @@ fn build_multi_region(
                 let zb = yb + z * sx;
                 for x in 0..sx {
                     let n = zb + x;
-                    let state = r.blocks.get(n);
-                    if state == 0 || covered.get(n) == Some(&true) {
+                    if r.blocks.get(n) == 0 || covered.get(n) == Some(&true) {
                         continue;
                     }
                     let p = I64Vec3::new(
@@ -1223,9 +1113,7 @@ fn build_multi_dense(
 
     for (ri, covered) in active_regions {
         let r = &scene.regions[*ri];
-        let sx = r.size[0] as usize;
-        let sy = r.size[1] as usize;
-        let sz = r.size[2] as usize;
+        let [sx, sy, sz] = r.size.map(|n| n as usize);
         for y in 0..sy {
             if y & 15 == 0 {
                 check(cancel)?;
@@ -1277,24 +1165,22 @@ fn build_multi_dense(
     let mut used_order = Vec::new();
     for &s in &grid {
         if s != 0 {
-            let su = usize::from(s);
-            if su < seen.len() && !seen[su] {
-                seen[su] = true;
-                used_order.push(u32::from(s));
-            }
+            record_state(u32::from(s), &mut seen, &mut used_order);
         }
     }
     let (palette, opaque) = resolve_palette(scene, assets, &used_order, cancel)?;
     mesh_dense_grid(
-        DenseGrid::U16(&grid),
-        gx,
-        plane,
-        [0, 0, 0],
-        dims,
-        cell_min,
-        min,
-        max,
-        stride,
+        &DenseGridView {
+            grid: DenseGrid::U16(&grid),
+            full_sx: gx,
+            full_plane: plane,
+            offset: [0, 0, 0],
+            dims,
+            cell_min,
+            min,
+            max,
+            stride,
+        },
         &palette,
         &opaque,
         quality,
@@ -1317,9 +1203,7 @@ fn build_multi_sparse(
     let mut cells: FxHashMap<I64Vec3, (u32, i64)> = FxHashMap::default();
     for (ri, covered) in active_regions {
         let r = &scene.regions[*ri];
-        let sx = r.size[0] as usize;
-        let sy = r.size[1] as usize;
-        let sz = r.size[2] as usize;
+        let [sx, sy, sz] = r.size.map(|n| n as usize);
         for y in 0..sy {
             if y & 15 == 0 {
                 check(cancel)?;
@@ -1359,11 +1243,7 @@ fn build_multi_sparse(
     let mut seen = vec![false; scene.palette.len()];
     let mut used_order = Vec::new();
     for &(_, s) in &keys {
-        let su = s as usize;
-        if su < seen.len() && !seen[su] {
-            seen[su] = true;
-            used_order.push(s);
-        }
+        record_state(s, &mut seen, &mut used_order);
     }
     let (palette, opaque_cube) = resolve_palette(scene, assets, &used_order, cancel)?;
 
@@ -1371,12 +1251,7 @@ fn build_multi_sparse(
     let center = min.as_dvec3() + span * 0.5;
     let inv_depth_span = (span.dot(EYE_D) + 4.).recip();
     let detailed = quality == Quality::Detailed;
-    let mut vertices = Vec::new();
-    let mut solid_indices = Vec::new();
-    let mut cutout_bases = Vec::new();
-    let mut glass = Vec::new();
-    let mut screen_min = Vec2::splat(f32::INFINITY);
-    let mut screen_max = Vec2::splat(f32::NEG_INFINITY);
+    let mut out = MeshBuilder::with_capacity(keys.len().min(32_768));
 
     for (i, (cell, state)) in keys.into_iter().rev().enumerate() {
         if i % 128 == 0 {
@@ -1399,49 +1274,13 @@ fn build_multi_sparse(
                     }
                 }
             }
-            if vertices.len() / 4 >= MAX_QUADS {
+            if !out.push_face_scaled(face, base_local, scale, inv_depth_span, has_above) {
                 return Ok(None);
-            }
-            let base = vertices.len() as u32;
-            let mut depth = 0.0f32;
-            for k in 0..4 {
-                let local = base_local + face.points[k].as_dvec3() * scale;
-                let sx = local.dot(RIGHT) as f32;
-                let sy = local.dot(UP) as f32;
-                let screen = Vec2::new(sx, sy);
-                screen_min = screen_min.min(screen);
-                screen_max = screen_max.max(screen);
-                let z = (0.5 - local.dot(EYE_D) * inv_depth_span).clamp(0.00001, 0.99999) as f32;
-                depth += z;
-                let color = if has_above && (face.low_y_mask & (1 << k)) != 0 {
-                    face.shadow_color
-                } else {
-                    face.lit_color
-                };
-                vertices.push(Vertex {
-                    p: [sx, sy, z],
-                    uv: face.uv[k],
-                    color,
-                });
-            }
-            match face.layer {
-                LAYER_SOLID => quad(&mut solid_indices, base),
-                LAYER_CUTOUT => cutout_bases.push(base),
-                _ => glass.push((depth, base)),
             }
         }
     }
 
-    finalize_mesh(
-        vertices,
-        solid_indices,
-        cutout_bases,
-        glass,
-        screen_min,
-        screen_max,
-        cancel,
-    )
-    .map(Some)
+    out.finish(cancel).map(Some)
 }
 
 #[inline]

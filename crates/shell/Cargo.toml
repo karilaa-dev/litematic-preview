@@ -5,7 +5,7 @@ edition.workspace = true
 
 [lib]
 name = "litematic_shell"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [target.'cfg(windows)'.dependencies]
 litematic-engine = { path = "../engine" }

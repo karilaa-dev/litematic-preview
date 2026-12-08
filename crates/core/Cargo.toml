@@ -6,6 +6,5 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 fastnbt = "2.6.3"
-flate2 = "1"
-indexmap = "2"
-serde = { version = "1", features = ["derive"] }
+flate2.workspace = true
+serde.workspace = true

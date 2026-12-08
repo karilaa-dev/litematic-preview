@@ -6,8 +6,8 @@ use anyhow::{anyhow, ensure, Result};
 use litematic_core::{parse, Scene};
 pub use litematic_render::{Image, Quality, FRAME_FILL};
 use litematic_render::{Mesh, Renderer};
-use lru::LruCache;
 use std::{
+    collections::HashMap,
     env,
     hash::Hash,
     path::PathBuf,
@@ -39,38 +39,50 @@ fn default_cache() -> Option<PathBuf> {
     Some(base.join("LitematicPreview").join("images-v1"))
 }
 
-struct Cache<K: Hash + Eq, V> {
-    values: LruCache<K, (Arc<V>, usize)>,
+struct Cache<K: Hash + Eq + Clone, V> {
+    values: HashMap<K, (Arc<V>, usize, u64)>,
     used: usize,
     limit: usize,
+    tick: u64,
 }
 
-impl<K: Hash + Eq, V> Cache<K, V> {
+impl<K: Hash + Eq + Clone, V> Cache<K, V> {
     fn new(limit: usize) -> Self {
         Self {
-            values: LruCache::unbounded(),
+            values: HashMap::new(),
             used: 0,
             limit,
+            tick: 0,
         }
     }
     fn get(&mut self, key: &K) -> Option<Arc<V>> {
-        self.values.get(key).map(|(v, _)| v.clone())
+        let entry = self.values.get_mut(key)?;
+        self.tick += 1;
+        entry.2 = self.tick;
+        Some(entry.0.clone())
     }
     fn put(&mut self, key: K, value: Arc<V>, bytes: usize) {
         if bytes > self.limit {
             return;
         }
-        if let Some((_, size)) = self.values.pop(&key) {
+        if let Some((_, size, _)) = self.values.remove(&key) {
             self.used -= size;
         }
         while self.used + bytes > self.limit || self.values.len() >= 128 {
-            if let Some((_, (_, size))) = self.values.pop_lru() {
-                self.used -= size;
-            } else {
+            let Some(oldest) = self
+                .values
+                .iter()
+                .min_by_key(|(_, (_, _, t))| *t)
+                .map(|(k, _)| k.clone())
+            else {
                 break;
+            };
+            if let Some((_, size, _)) = self.values.remove(&oldest) {
+                self.used -= size;
             }
         }
-        self.values.put(key, (value, bytes));
+        self.tick += 1;
+        self.values.insert(key, (value, bytes, self.tick));
         self.used += bytes;
     }
 }
@@ -381,6 +393,7 @@ impl Engine {
             // populate an image entry under a different pack's revision.
             work.renderer = Some((revision.clone(), renderer));
         }
+        let work = &mut *work;
         let renderer = &work.renderer.as_ref().unwrap().1;
         let actual = renderer.asset_revision().to_owned();
         times.setup = t.elapsed();
@@ -392,13 +405,7 @@ impl Engine {
                 mesh
             }
             None => {
-                let mesh = Arc::new(
-                    work.renderer
-                        .as_ref()
-                        .unwrap()
-                        .1
-                        .mesh(&scene, quality, cancel)?,
-                );
+                let mesh = Arc::new(renderer.mesh(&scene, quality, cancel)?);
                 work.meshes.put(mesh_key, mesh.clone(), mesh.size_bytes());
                 times.hit = "rendered";
                 mesh
@@ -407,15 +414,9 @@ impl Engine {
         times.mesh = t.elapsed();
         check(cancel)?;
         let t = Instant::now();
-        let image = Arc::new(
-            work.renderer
-                .as_ref()
-                .unwrap()
-                .1
-                .render(&mesh, size, quality, cancel)?,
-        );
+        let image = Arc::new(renderer.render(&mesh, size, quality, cancel)?);
         times.render = t.elapsed();
-        times.adapter = work.renderer.as_ref().unwrap().1.adapter_name().to_owned();
+        times.adapter = renderer.adapter_name().to_owned();
         check(cancel)?;
         if actual == revision {
             self.images

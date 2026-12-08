@@ -2,7 +2,6 @@ use crate::assets::{Alpha, Assets};
 use glam::{Mat3, Vec3};
 use litematic_core::BlockState;
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -86,8 +85,16 @@ struct VariantItem {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum WhenValue {
+    Str(String),
+    List(Vec<BTreeMap<String, WhenValue>>),
+    Ignore(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
 struct MultipartPart {
-    when: Option<Value>,
+    when: Option<BTreeMap<String, WhenValue>>,
     apply: VariantApply,
 }
 
@@ -160,26 +167,21 @@ pub(crate) fn namespace(s: &str) -> String {
     }
 }
 
-fn matches_condition(v: &Value, state: &BlockState, level: u8) -> bool {
+fn matches_condition(obj: &BTreeMap<String, WhenValue>, state: &BlockState, level: u8) -> bool {
     if level > 16 {
         return false;
     }
-    v.as_object().is_some_and(|obj| {
-        obj.iter().all(|(prop, val)| match prop.as_str() {
-            "OR" => val
-                .as_array()
-                .is_some_and(|ops| ops.iter().any(|o| matches_condition(o, state, level + 1))),
-            "AND" => val
-                .as_array()
-                .is_some_and(|ops| ops.iter().all(|o| matches_condition(o, state, level + 1))),
-            _ => val
-                .as_str()
-                .zip(state.properties.get(prop))
-                .is_some_and(|(s, actual)| {
-                    let (invert, s) = s.strip_prefix('!').map_or((false, s), |x| (true, x));
-                    s.split('|').any(|x| x == actual) ^ invert
-                }),
-        })
+    obj.iter().all(|(prop, val)| match (prop.as_str(), val) {
+        ("OR", WhenValue::List(ops)) => ops.iter().any(|o| matches_condition(o, state, level + 1)),
+        ("AND", WhenValue::List(ops)) => ops.iter().all(|o| matches_condition(o, state, level + 1)),
+        ("OR" | "AND", _) => false,
+        (_, WhenValue::Str(s)) => state.properties.get(prop).is_some_and(|actual| {
+            let (invert, s) = s
+                .strip_prefix('!')
+                .map_or((false, s.as_str()), |x| (true, x));
+            s.split('|').any(|x| x == actual) ^ invert
+        }),
+        (_, WhenValue::List(_) | WhenValue::Ignore(_)) => false,
     })
 }
 
@@ -268,7 +270,7 @@ impl Assets {
         }
         let parsed = self
             .model_json(id)
-            .and_then(|json| serde_json::from_str::<RawModel>(&json).ok())
+            .and_then(|json| serde_json::from_str::<RawModel>(json).ok())
             .map(Arc::new);
         let mut cache = self.raw_models.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() < 4096 {
@@ -279,7 +281,7 @@ impl Assets {
 
     fn resolve_resource(&self, state: &BlockState) -> Option<Model> {
         let state_raw = self.state_json(&state.name)?;
-        let doc: BlockStateDoc = serde_json::from_str(&state_raw).ok()?;
+        let doc: BlockStateDoc = serde_json::from_str(state_raw).ok()?;
         let mut instances: Vec<&VariantItem> = Vec::new();
         if let Some(variants) = &doc.variants {
             let (_, val) = variants.iter().find(|(k, _)| {

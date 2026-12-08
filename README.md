@@ -52,7 +52,7 @@ cargo build --locked --release --workspace
 .\target\release\litematic-preview.exe render .\example.litematic .\example.png --size 640 --quality detailed
 ```
 
-The renderer and diagnostic CLI also build on Linux. `render` always generates the build image and prints its cache/backend timings. Windows uses the DX12 or Vulkan wgpu backends. The renderer falls back to CPU rasterization if graphics initialization or readback fails. The Windows OpenGL backend is excluded because its detached window thread could outlive the DLL. Requests support square output from 1 to 2048 pixels. See the [benchmark and fixture commands](docs/performance.md).
+The renderer and diagnostic CLI also build on Linux. `render` always generates the build image and prints its cache/backend timings. Windows uses the DX12 or Vulkan wgpu backends. Software GPU emulators (such as WARP or llvmpipe) are skipped by default in favor of the tiled CPU rasterizer; set `LITEMATIC_GPU=software` to force a software graphics adapter or `LITEMATIC_GPU=cpu` to force CPU rasterization. The renderer also falls back to CPU rasterization if graphics initialization or readback fails. The Windows OpenGL backend is excluded because its detached window thread could outlive the DLL. Requests support square output from 1 to 2048 pixels. See the [benchmark and fixture commands](docs/performance.md).
 
 ## Supported content
 
@@ -84,7 +84,7 @@ cargo run --release --locked -p litematic-shell --example shell-smoke -- target/
 
 The Windows workflow builds the x64 DLL, checks its PE exports, and exercises COM activation, DIB pixels/ownership, progressive paints, keyboard forwarding, resizing, selection changes and unload through the native harness. It also tests per-user installation and rollback. The registered smoke example requests a thumbnail via the Shell and a preview via the out-of-process class. Run it after installation with `cargo run --release --locked -p litematic-shell --example registered-smoke -- fixtures/small.litematic`. The registered CI check runs with its own ordinary user profile. See the [branch build runs](https://github.com/karilaa-dev/litematic-preview/actions/workflows/build.yml?query=branch%3Afeature%2Fexplorer-preview) for native results and the package.
 
-Development checks passed 23 portable tests on Linux, including Vulkan texture readback, and four shell unit tests under native Windows x64 MSVC. The optimized x64 GNU build also passed 27 physical DLL load/render/unload cycles under Wine 11.20 after the Windows backend fix. Wine used the CPU fallback in that run.
+Development checks passed 26 portable tests on Linux (including Vulkan texture readback), 5 shell unit tests and 3 full COM/DLL load/render/unload cycles under headless Wine on the optimized x64 GNU build (3.95 MB `litematic_shell.dll`, 4.25 MB `litematic-preview.exe` with embedded 1.21.1 assets). Wine used the CPU fallback in that run.
 
 On the hosted Windows Server 2022 runner, the registered standard-user test returned a 192 × 192 thumbnail with 730 distinct non-gray colors for the small fixture. It activated the preview in `System32\prevhost.exe`, resized the child window, observed detailed-render completion and unloaded the preview. This runner reported medium process integrity (RID `0x2000`) for Prevhost. Low-integrity host behavior still needs confirmation in a Windows desktop session. [Native activation log](https://github.com/karilaa-dev/litematic-preview/actions/runs/48048933852/job/147417301915)
 

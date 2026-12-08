@@ -1,10 +1,12 @@
 use super::*;
 use litematic_core::{BlockState, Blocks, Region};
+use std::collections::BTreeMap;
+#[cfg(feature = "prepare-assets")]
 use std::{
-    collections::BTreeMap,
     fs::{self, File},
-    io::{Cursor, Write},
+    io::Write,
 };
+#[cfg(feature = "prepare-assets")]
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 fn state(name: &str) -> BlockState {
@@ -151,6 +153,7 @@ fn far_regions_and_a_later_air_override_do_not_fill_the_world_between_them() {
     );
 }
 
+#[cfg(feature = "prepare-assets")]
 #[test]
 fn prepared_multipart_rotated_parent_with_translucent_texture() {
     let dir = tempfile::tempdir().unwrap();
@@ -175,15 +178,21 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
             .unwrap();
         z.write_all(json.as_bytes()).unwrap();
     }
-    let pixels = image::RgbaImage::from_pixel(16, 16, image::Rgba([30u8, 160, 230, 127]));
-    let mut png = Cursor::new(Vec::new());
-    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        let pixels = [30u8, 160, 230, 127].repeat(16 * 16);
+        writer.write_image_data(&pixels).unwrap();
+    }
     z.start_file(
         "assets/demo/textures/paint/blue.png",
         SimpleFileOptions::default(),
     )
     .unwrap();
-    z.write_all(png.get_ref()).unwrap();
+    z.write_all(&png_bytes).unwrap();
     z.finish().unwrap();
     prepare_assets(&source, &destination).unwrap();
     let assets = Assets::read(&destination).unwrap();

@@ -99,7 +99,7 @@ impl Gpu {
             .await?;
         let atlas = w::Extent3d {
             width: WIDTH as u32,
-            height: (assets.pixels.len() / (4 * WIDTH)) as u32,
+            height: assets.atlas_height() as u32,
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&w::TextureDescriptor {
@@ -112,16 +112,18 @@ impl Gpu {
             usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            texture.as_image_copy(),
-            &assets.pixels,
-            w::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(WIDTH as u32 * 4),
-                rows_per_image: None,
-            },
-            atlas,
-        );
+        assets.with_pixels(true, |pixels| {
+            queue.write_texture(
+                texture.as_image_copy(),
+                pixels,
+                w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(WIDTH as u32 * 4),
+                    rows_per_image: None,
+                },
+                atlas,
+            );
+        });
         let view = texture.create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
         let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {

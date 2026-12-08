@@ -5,8 +5,10 @@ mod mesh;
 mod model;
 mod raster;
 use anyhow::{ensure, Result};
+pub use assets::asset_revision;
+#[cfg(feature = "prepare-assets")]
+pub use assets::prepare_assets;
 use assets::Assets;
-pub use assets::{asset_revision, prepare_assets};
 use litematic_core::Scene;
 pub use mesh::Mesh;
 use std::{
