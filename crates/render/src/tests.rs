@@ -1,0 +1,354 @@
+use super::*;
+use litematic_core::{BlockState, Region};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{Cursor, Write},
+};
+use zip::{write::SimpleFileOptions, ZipWriter};
+
+fn state(name: &str) -> BlockState {
+    BlockState {
+        name: name.into(),
+        properties: BTreeMap::new(),
+    }
+}
+fn line(names: &[&str]) -> Scene {
+    let mut palette = vec![state("minecraft:air")];
+    palette.extend(names.iter().map(|n| state(n)));
+    Scene {
+        version: 6,
+        data_version: 3700,
+        palette,
+        preview: None,
+        regions: vec![Region {
+            name: "line".into(),
+            min: [0; 3],
+            size: [names.len() as u32, 1, 1],
+            blocks: (1..=names.len() as u32).collect(),
+        }],
+    }
+}
+fn cpu(assets: Assets) -> Renderer {
+    Renderer {
+        assets,
+        gpu: None,
+        adapter: "test CPU".into(),
+        gpu_failed: AtomicBool::new(false),
+    }
+}
+#[test]
+fn cull_only_completely_opaque_neighbours() {
+    let r = cpu(Assets::fallback());
+    let count = |neighbour| {
+        r.mesh(
+            &line(&["minecraft:stone", neighbour]),
+            Quality::Fast,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .vertices
+        .len()
+            / 4
+    };
+    assert_eq!(count("minecraft:stone"), 5);
+    assert_eq!(count("minecraft:glass"), 6);
+    assert_eq!(count("minecraft:oak_slab"), 6);
+    assert_eq!(count("minecraft:oak_fence"), 6);
+}
+
+#[test]
+fn projection_stays_stable_with_large_world_offsets_and_quality() {
+    let r = cpu(Assets::fallback());
+    let mut scene = line(&["minecraft:blue_wool", "minecraft:glass"]);
+    let cancel = AtomicBool::new(false);
+    let fast = r.mesh(&scene, Quality::Fast, &cancel).unwrap();
+    scene.regions[0].min = [30_000_000, -30_000_000, 29_999_999];
+    let detail = r.mesh(&scene, Quality::Detailed, &cancel).unwrap();
+    assert_eq!(
+        fast.vertices.iter().map(|v| v.p).collect::<Vec<_>>(),
+        detail.vertices.iter().map(|v| v.p).collect::<Vec<_>>()
+    );
+    let near = r.render(&fast, 128, Quality::Fast, &cancel).unwrap();
+    let far = r.render(&detail, 128, Quality::Detailed, &cancel).unwrap();
+    assert_eq!(near.width, far.width);
+    assert!(near
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[2] > 100 && p[0] < 80 && p[3] == 255));
+    assert!(near
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] > 0 && p[3] < 255 && p[2] > p[0]));
+    assert_ne!(near.rgba, far.rgba);
+    assert!(r
+        .mesh(&scene, Quality::Fast, &AtomicBool::new(true))
+        .is_err());
+}
+
+#[test]
+fn tapered_build_fills_and_centers_both_render_profiles() {
+    let mut scene = line(&["minecraft:stone"]);
+    // A broad foundation and a corner spire leave most upper corners empty.
+    let base = &mut scene.regions[0];
+    base.size = [19, 1, 19];
+    base.blocks = vec![1; 19 * 19];
+    scene.regions.push(Region {
+        name: "spire".into(),
+        min: [18, 1, 18],
+        size: [1, 31, 1],
+        blocks: vec![1; 31],
+    });
+    let renderer = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    for quality in [Quality::Fast, Quality::Detailed] {
+        let mesh = renderer.mesh(&scene, quality, &cancel).unwrap();
+        for side in [64, 256] {
+            let image = renderer.render(&mesh, side, quality, &cancel).unwrap();
+            let (mut left, mut top, mut right, mut bottom) = (side, side, 0, 0);
+            for (i, pixel) in image.rgba.as_chunks::<4>().0.iter().enumerate() {
+                if pixel[3] != 0 {
+                    let (x, y) = (i as u32 % side, i as u32 / side);
+                    left = left.min(x);
+                    right = right.max(x + 1);
+                    top = top.min(y);
+                    bottom = bottom.max(y + 1);
+                }
+            }
+            assert!(left > 0 && top > 0 && right < side && bottom < side);
+            assert!(left.abs_diff(side - right) <= 2 && top.abs_diff(side - bottom) <= 2);
+            assert!((right - left).max(bottom - top) >= side * 95 / 100);
+        }
+    }
+}
+
+#[test]
+fn far_regions_and_a_later_air_override_do_not_fill_the_world_between_them() {
+    let mut s = line(&["minecraft:stone"]);
+    s.regions.push(Region {
+        name: "far".into(),
+        min: [29_999_999; 3],
+        size: [1; 3],
+        blocks: vec![1],
+    });
+    s.regions.push(Region {
+        name: "replace".into(),
+        min: [0; 3],
+        size: [1; 3],
+        blocks: vec![0],
+    });
+    let r = cpu(Assets::fallback());
+    let m = r.mesh(&s, Quality::Fast, &AtomicBool::new(false)).unwrap();
+    assert_eq!(m.vertices.len(), 12);
+    assert!(
+        m.vertices.iter().any(|v| v.p[0] > 0.6),
+        "overwritten distant cube must not affect framing"
+    );
+}
+
+#[test]
+fn prepared_multipart_rotated_parent_with_translucent_texture() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("resources.zip");
+    let destination = dir.path().join("assets.pack");
+    let mut z = ZipWriter::new(File::create(&source).unwrap());
+    for (path, json) in [
+        (
+            "blockstates/demo.json",
+            r#"{"multipart":[{"when":{"OR":[{"active":"true"},{"charge":"1|2"}]},"apply":{"model":"demo:special/child","y":90}},{"when":{"active":"false"},"apply":{"model":"demo:block/missing"}}]}"#,
+        ),
+        (
+            "models/special/child.json",
+            r#"{"parent":"demo:parent/base","textures":{"all":"demo:paint/blue"}}"#,
+        ),
+        (
+            "models/parent/base.json",
+            r##"{"textures":{"layer":"#all"},"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"north":{"texture":"#layer","cullface":"north"}}}]}"##,
+        ),
+    ] {
+        z.start_file(format!("assets/demo/{path}"), SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(json.as_bytes()).unwrap();
+    }
+    let pixels = image::RgbaImage::from_pixel(16, 16, image::Rgba([30u8, 160, 230, 127]));
+    let mut png = Cursor::new(Vec::new());
+    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    z.start_file(
+        "assets/demo/textures/paint/blue.png",
+        SimpleFileOptions::default(),
+    )
+    .unwrap();
+    z.write_all(png.get_ref()).unwrap();
+    z.finish().unwrap();
+    prepare_assets(&source, &destination).unwrap();
+    let assets = Assets::read(&destination).unwrap();
+    assert_eq!(assets.revision, asset_revision(&destination).unwrap());
+    let mut scene = line(&["demo:demo"]);
+    scene.palette[1]
+        .properties
+        .insert("active".into(), "true".into());
+    let model = assets.model(&scene.palette[1]);
+    assert_eq!(model.faces.len(), 1);
+    assert_eq!(model.faces[0].cull, Some([1, 0, 0]));
+    assert!(!model.opaque_cube);
+    let r = cpu(assets);
+    let cancel = AtomicBool::new(false);
+    let mesh = r.mesh(&scene, Quality::Detailed, &cancel).unwrap();
+    assert_eq!(mesh.opaque_indices, 0);
+    let image = r.render(&mesh, 128, Quality::Detailed, &cancel).unwrap();
+    assert!(image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] == 127 && p[2] > 145 && p[0] < 32));
+    // Adding half a million empty cells must preserve individual stair faces,
+    // transparent glass, and this transferred texture in both profiles.
+    let mut compact = line(&["demo:demo", "minecraft:oak_stairs", "minecraft:glass"]);
+    compact.palette[1].properties = scene.palette[1].properties.clone();
+    let mut padded = line(&["demo:demo", "minecraft:oak_stairs", "minecraft:glass"]);
+    padded.palette = compact.palette.clone();
+    padded.regions[0].size = [100, 50, 100];
+    padded.regions[0].blocks = vec![0; 500_000];
+    padded.regions[0].blocks[251_037..251_040].copy_from_slice(&[1, 2, 3]);
+    for q in [Quality::Fast, Quality::Detailed] {
+        let expected = r.mesh(&compact, q, &cancel).unwrap();
+        let actual = r.mesh(&padded, q, &cancel).unwrap();
+        assert_eq!(actual.indices, expected.indices);
+        assert_eq!(actual.opaque_indices, expected.opaque_indices);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&actual.vertices),
+            bytemuck::cast_slice::<_, u8>(&expected.vertices)
+        );
+    }
+    let mut data = fs::read(&destination).unwrap();
+    *data.last_mut().unwrap() ^= 1;
+    fs::write(&destination, data).unwrap();
+    assert!(Assets::read(&destination).is_err());
+}
+
+#[test]
+fn fallback_distinguishes_building_materials_without_textures() {
+    use crate::model::base_color;
+    let brick = base_color("minecraft:bricks");
+    let stone = base_color("minecraft:cracked_stone_bricks");
+    let moss = base_color("minecraft:mossy_stone_bricks");
+    assert!(brick[0] > brick[1] + 30 && stone[0].abs_diff(stone[1]) < 8 && moss[1] > moss[0]);
+    let fresh = base_color("minecraft:cut_copper_stairs");
+    let weather = base_color("minecraft:weathered_cut_copper");
+    let patina = base_color("minecraft:waxed_oxidized_cut_copper_slab");
+    assert!(fresh[0] > weather[0] && weather[0] > patina[0] && patina[1] > patina[0] + 40);
+    let assets = Assets::fallback();
+    let log = assets.model(&state("minecraft:oak_log"));
+    let stripped = assets.model(&state("minecraft:stripped_oak_log"));
+    assert!(log.faces[0].color[0] < stripped.faces[0].color[0]);
+}
+
+#[test]
+fn both_triangles_of_a_translucent_quad_cover_each_pixel_once() {
+    let assets = Assets::fallback();
+    let vertices = [
+        [-1., -1., 0.5],
+        [-1., 1., 0.5],
+        [1., 1., 0.5],
+        [1., -1., 0.5],
+    ]
+    .map(|p| mesh::Vertex {
+        p,
+        uv: [0.; 2],
+        color: [255, 0, 0, 128],
+    })
+    .to_vec();
+    let mesh = Mesh {
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        opaque_indices: 0,
+    };
+    let pixels = raster::draw(&mesh, &assets, 16, &AtomicBool::new(false)).unwrap();
+    assert!(pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|p| *p == [128, 0, 0, 128]));
+}
+
+#[test]
+fn rotated_locked_top_face_uses_world_uvs_and_state_tints_are_specific() {
+    use serde_json::json;
+    let mut assets = Assets::fallback();
+    assets.index.models.insert("minecraft:block/wire".into(),json!({
+        "elements":[{"from":[0,0,0],"to":[16,2,16],"faces":{"up":{"texture":"minecraft:block/grey","tintindex":0}}}]
+    }).to_string());
+    assets.index.tiles.insert("minecraft:block/grey".into(), 1);
+    let doc =
+        json!({"variants":{"":{"model":"minecraft:block/wire","y":90,"uvlock":true}}}).to_string();
+    for name in ["minecraft:redstone_wire", "somepack:thing"] {
+        assets.index.states.insert(name.into(), doc.clone());
+    }
+    for power in [0, 15] {
+        let mut wire = state("minecraft:redstone_wire");
+        wire.properties.insert("power".into(), power.to_string());
+        let model = assets.model(&wire);
+        let face = &model.faces[0];
+        for (p, uv) in face.points.iter().zip(face.uv) {
+            assert!((p.x * 16. - uv[0]).abs() < 0.001 && (p.z * 16. - uv[1]).abs() < 0.001);
+        }
+        assert_eq!(face.color[0], if power == 0 { 77 } else { 255 });
+    }
+    assert_eq!(
+        assets.model(&state("somepack:thing")).faces[0].color,
+        [255; 4]
+    );
+}
+
+#[test]
+fn native_offscreen_readback_agrees_with_reference_rasterizer_when_available() {
+    let assets = Assets::fallback();
+    let Ok(gpu) = pollster::block_on(crate::gpu::Gpu::new(&assets)) else {
+        eprintln!("No offscreen graphics adapter; CPU path covered separately");
+        return;
+    };
+    // Non-square triangles and odd row pitch catch a vertical flip or incorrect
+    // 256-byte copy alignment. Blue and glass distinguish channel/alpha errors.
+    let mut scene = line(&[
+        "minecraft:glass",
+        "minecraft:blue_wool",
+        "minecraft:oak_stairs",
+    ]);
+    scene.palette[3]
+        .properties
+        .insert("facing".into(), "east".into());
+    let cancel = AtomicBool::new(false);
+    let mesh = mesh::build(&scene, &assets, Quality::Fast, &cancel).unwrap();
+    let actual = gpu.draw(&mesh, 89).unwrap();
+    let expected = raster::draw(&mesh, &assets, 89, &cancel).unwrap();
+    let mismatches = actual
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0)
+        .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 3))
+        .count();
+    assert!(
+        mismatches < 89 * 89 / 100,
+        "{} pixels differ on {}",
+        mismatches,
+        gpu.name
+    );
+}
+
+#[test]
+fn default_asset_revision_matches_the_loaded_atlas() {
+    let assets = Assets::default_pack().unwrap();
+    assert_eq!(assets.revision, DEFAULT_ASSET_REVISION);
+    #[cfg(litematic_embedded_assets)]
+    assert!(
+        !assets.index.models.is_empty()
+            || !assets.index.tiles.is_empty()
+            || !assets.index.states.is_empty()
+    );
+}

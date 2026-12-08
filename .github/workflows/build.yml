@@ -1,0 +1,101 @@
+name: Build and verify
+on:
+  push:
+    branches: [master, 'feature/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+  windows-x64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Prepare vanilla block assets for the Windows package
+        shell: pwsh
+        run: |
+          $jar = Join-Path $env:RUNNER_TEMP 'minecraft-1.21.1.jar'
+          $pack = Join-Path $env:RUNNER_TEMP 'minecraft-1.21.1.pack'
+          Invoke-WebRequest 'https://piston-data.mojang.com/v1/objects/30c73b1c5da787909b2f73340419fdf13b9def88/client.jar' -OutFile $jar
+          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '499f6897d1837516680f3114072d8106e11c9adcd933fe5cf051b551089b0c99') { throw 'Unexpected Minecraft 1.21.1 client digest' }
+          cargo run --locked --release -p litematic-preview -- prepare-assets $jar --output $pack
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "LITEMATIC_ASSET_PACK=$pack" >> $env:GITHUB_ENV
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --release --locked --workspace
+      - run: cargo build --release --locked --workspace
+      - name: Check AMD64 DLL exports and native shell behavior
+        shell: pwsh
+        run: |
+          python -c "from pathlib import Path; import os; pack=Path(os.environ['LITEMATIC_ASSET_PACK']).read_bytes(); assert all(pack in Path('target/release', name).read_bytes() for name in ('litematic_shell.dll','litematic-preview.exe')), 'missing embedded assets'"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          $pe = & $dumpbin.FullName /headers /exports target/release/litematic_shell.dll | Out-String
+          foreach ($pattern in 'machine \(x64\)', '\bDllGetClassObject\b', '\bDllCanUnloadNow\b') {
+            if ($pe -notmatch $pattern) { throw "Missing PE property $pattern" }
+          }
+          cargo run --release --locked -p litematic-core --example fixtures -- fixtures
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
+      - name: Validate registration and package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist
+          Copy-Item target/release/litematic_shell.dll,target/release/litematic-preview.exe,README.md -Destination dist
+          Copy-Item scripts,docs -Destination dist -Recurse
+          $ext = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Classes\.litematic')
+          $ext.SetValue('','Fixture.Open'); $ext.Dispose()
+          ./dist/scripts/install.ps1
+          $association = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.litematic','','')
+          if ($association -ne 'Fixture.Open') { throw 'Changed file-open association' }
+          $class = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.litematic\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}','','')
+          if ($class -ne '{42F71B69-0D5E-48DE-95A4-35EAF6068402}') { throw 'Preview registration failed' }
+          ./dist/scripts/uninstall.ps1
+          if (Test-Path 'HKCU:\Software\Classes\.litematic\shellex') { throw 'Registration rollback failed' }
+          if ([Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.litematic','','') -ne 'Fixture.Open') { throw 'Lost association during uninstall' }
+
+          # Reinstall over existing handlers, then simulate another installer
+          # claiming the thumbnail association while ours is active.
+          $previewKey = 'Software\Classes\.litematic\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}'
+          $thumbKey = 'Software\Classes\.litematic\shellex\{e357fccd-a995-4576-b01f-234630154e96}'
+          $root = [Microsoft.Win32.Registry]::CurrentUser
+          $k = $root.CreateSubKey($previewKey); $k.SetValue('','PriorPreview'); $k.Dispose()
+          ./dist/scripts/install.ps1
+          $k = $root.CreateSubKey($thumbKey); $k.SetValue('','LaterThumbnail'); $k.Dispose()
+          ./dist/scripts/uninstall.ps1
+          if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$previewKey",'','') -ne 'PriorPreview') { throw 'Lost existing preview registration' }
+          if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$thumbKey",'','') -ne 'LaterThumbnail') { throw 'Overwrote newer thumbnail registration' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: litematic-preview-windows-x64
+          path: dist/
+          if-no-files-found: error
+      - name: Exercise registered handlers as a standard user
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p litematic-shell --example registered-smoke
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./.github/scripts/test-registered.ps1
