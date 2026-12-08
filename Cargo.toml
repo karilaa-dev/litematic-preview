@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/render", "crates/engine", "crates/cli", "crates/shell"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+
+[workspace.dependencies]
+anyhow = "1"
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0

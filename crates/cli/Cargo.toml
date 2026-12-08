@@ -1,0 +1,11 @@
+[package]
+name = "litematic-preview"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+png = "0.18"
+clap = { version = "4", features = ["derive"] }
+litematic-engine = { path = "../engine" }
+litematic-render = { path = "../render" }
