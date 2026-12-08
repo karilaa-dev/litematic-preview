@@ -48,7 +48,7 @@ cargo build --locked --release --workspace
 .\target\release\litematic-preview.exe render .\example.litematic .\example.png --size 640 --quality detailed
 ```
 
-The renderer and diagnostic CLI also build on Linux. `render` always generates the build image and prints its cache/backend timings. A process can render offline with wgpu or use the CPU triangle rasterizer if graphics initialization or readback fails. Requests support square output from 1 to 2048 pixels. See the [benchmark and fixture commands](docs/performance.md).
+The renderer and diagnostic CLI also build on Linux. `render` always generates the build image and prints its cache/backend timings. Windows uses the DX12 or Vulkan wgpu backends. The renderer falls back to CPU rasterization if graphics initialization or readback fails. The Windows OpenGL backend is excluded because its detached window thread could outlive the DLL. Requests support square output from 1 to 2048 pixels. See the [benchmark and fixture commands](docs/performance.md).
 
 ## Supported content
 
@@ -78,6 +78,8 @@ cargo run --release --locked -p litematic-core --example fixtures -- fixtures
 cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
 ```
 
-The Windows workflow builds the x64 DLL, checks its PE exports, and exercises COM activation, DIB pixels/ownership, progressive paints, keyboard forwarding, resizing, selection changes and unload through the native harness. It also tests per-user installation and rollback. The registered smoke example requests a thumbnail via the Shell and a preview via the out-of-process class. Run it after installation with `cargo run --release --locked -p litematic-shell --example registered-smoke -- fixtures/small.litematic`. Check the Actions run for the outcome of each gate.
+The Windows workflow builds the x64 DLL, checks its PE exports, and exercises COM activation, DIB pixels/ownership, progressive paints, keyboard forwarding, resizing, selection changes and unload through the native harness. It also tests per-user installation and rollback. The registered smoke example requests a thumbnail via the Shell and a preview via the out-of-process class. Run it after installation with `cargo run --release --locked -p litematic-shell --example registered-smoke -- fixtures/small.litematic`. The registered CI check runs with its own ordinary user profile. See the [branch build runs](https://github.com/karilaa-dev/litematic-preview/actions/workflows/build.yml?query=branch%3Afeature%2Fexplorer-preview) for native results and the package.
+
+Development checks passed 23 portable tests on Linux, including Vulkan texture readback, and four shell unit tests under native Windows x64 MSVC. The optimized x64 GNU build also passed 27 physical DLL load/render/unload cycles under Wine 11.20 after the Windows backend fix. Wine used the CPU fallback in that run.
 
 **Desktop acceptance still requires an interactive Windows Explorer session.** Inspect Large and Extra large icons for several files, including one without a saved image. Open the Preview pane, resize it and navigate rapidly between distinct builds. Check that the final image follows selection, the shell remains responsive, and cached icons survive reopening the folder. Confirm file opening and uninstall on that machine. Windows ARM64 is untested.

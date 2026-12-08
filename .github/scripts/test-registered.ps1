@@ -1,0 +1,41 @@
+# Runs only on the disposable Windows CI VM. Elevated COM clients can ignore
+# per-user COM registrations. Use an ordinary local user for Shell activation.
+[CmdletBinding()]
+param()
+$ErrorActionPreference = 'Stop'
+$stage = Join-Path $env:PUBLIC ('litematic-test-' + [guid]::NewGuid().ToString('N'))
+$name = 'LpSmoke' + [guid]::NewGuid().ToString('N').Substring(0,8)
+$secret = ConvertTo-SecureString ('Lp1!' + [guid]::NewGuid().ToString('N')) -AsPlainText -Force
+$user = $null
+try {
+    [void](New-Item -ItemType Directory $stage)
+    Copy-Item dist -Destination $stage -Recurse
+    Copy-Item target/release/examples/registered-smoke.exe,fixtures/small.litematic -Destination $stage
+    $script = Join-Path $stage 'exercise.ps1'
+    @'
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $PSScriptRoot
+Write-Output ([Security.Principal.WindowsIdentity]::GetCurrent().Name)
+whoami.exe /groups | Select-String 'S-1-16-'
+if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Shell test requires an ordinary user token'
+}
+.\dist\scripts\install.ps1
+try {
+    .\registered-smoke.exe .\small.litematic
+    if ($LASTEXITCODE) { throw "Registered smoke returned $LASTEXITCODE" }
+} finally {
+    .\dist\scripts\uninstall.ps1
+}
+'@ | Set-Content -LiteralPath $script -Encoding utf8
+    $user = New-LocalUser -Name $name -Password $secret
+    $credential = [pscredential]::new("$env:COMPUTERNAME\$name",$secret)
+    $stdout = Join-Path $env:RUNNER_TEMP 'registered-shell-out.txt'
+    $stderr = Join-Path $env:RUNNER_TEMP 'registered-shell-err.txt'
+    $proc = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -LoadUserProfile -Credential $credential -WorkingDirectory $stage -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ArgumentList '-NoProfile','-NonInteractive','-File',"`"$script`""
+    Get-Content $stdout,$stderr
+    if ($proc.ExitCode -ne 0) { throw "Standard-user test exited with $($proc.ExitCode)" }
+} finally {
+    if ($user) { Remove-LocalUser -SID $user.SID }
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+}
