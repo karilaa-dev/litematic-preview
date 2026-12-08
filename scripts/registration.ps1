@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('Install','Uninstall')]$Mode, [string]$Dll)
+param([Parameter(Mandatory)][ValidateSet('Install','Uninstall')]$Mode, [string]$Dll, [switch]$Replace)
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess) { throw 'Run 64-bit PowerShell.' }
 
@@ -19,7 +19,10 @@ function Entry($Path,$Name,$Value) {
     [pscustomobject]@{ Path=$Path; Name=$Name; Value=$Value }
 }
 
-function Plan($Library) {
+# Journals written before .schem support omit Extensions and cover only .litematic.
+$extensions = @('.litematic','.schem')
+
+function Plan($Library, $Extensions) {
     foreach ($class in @($thumb,$preview)) {
         $key = "$classes\CLSID\$class"
         Entry "$key\InprocServer32" '' $Library
@@ -27,7 +30,7 @@ function Plan($Library) {
     }
     Entry "$classes\CLSID\$preview" 'AppID' '{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}'
     Entry 'Software\Microsoft\Windows\CurrentVersion\PreviewHandlers' $preview 'Litematic Preview'
-    foreach ($ext in @('.litematic','SystemFileAssociations\.litematic')) {
+    foreach ($ext in @($Extensions | ForEach-Object { $_; "SystemFileAssociations\$_" })) {
         Entry "$classes\$ext\shellex\{e357fccd-a995-4576-b01f-234630154e96}" '' $thumb
         Entry "$classes\$ext\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}" '' $preview
     }
@@ -59,11 +62,12 @@ function Snapshot($Entries) {
             $prior += [pscustomobject]@{ Exists=[bool]$exists; Value=$value; Kind=$kind }
         } finally { if ($k) { $k.Dispose() } }
     }
-    [pscustomobject]@{ Library=$Dll; Prior=$prior; Missing=@($missing) }
+    [pscustomobject]@{ Library=$Dll; Extensions=$extensions; Prior=$prior; Missing=@($missing) }
 }
 
 function Restore($State) {
-    $entries = @(Plan $State.Library)
+    $planned = if ($State.Extensions) { @($State.Extensions) } else { @('.litematic') }
+    $entries = @(Plan $State.Library $planned)
     if ($entries.Count -ne $State.Prior.Count) { throw 'Invalid registration journal.' }
     for ($i=$entries.Count-1; $i -ge 0; $i--) {
         $e=$entries[$i]; $p=$State.Prior[$i]
@@ -84,6 +88,9 @@ function Restore($State) {
         if ($empty) { $hive.DeleteSubKey($path,$false) }
     }
     Remove-Item -LiteralPath $journal
+    if ((Test-Path -LiteralPath $stateDir) -and @(Get-ChildItem -LiteralPath $stateDir -Force).Count -eq 0) {
+        try { Remove-Item -LiteralPath $stateDir } catch {}
+    }
 }
 
 $mutex = [Threading.Mutex]::new($false, 'Local\LitematicPreviewRegistration')
@@ -93,10 +100,12 @@ try {
     if ($Mode -eq 'Uninstall') {
         if (Test-Path -LiteralPath $journal) { Restore (Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json) }
     } else {
-        if (Test-Path -LiteralPath $journal) { throw 'An installation journal exists. Run uninstall.ps1 before replacing this build.' }
         $Dll = (Get-Item -LiteralPath $Dll).FullName
         if ([IO.Path]::GetFileName($Dll) -ine 'litematic_shell.dll') { throw 'Expected litematic_shell.dll.' }
-        $entries = @(Plan $Dll)
+        # The MSI replaces an earlier ZIP installation instead of failing on it.
+        if ($Replace -and (Test-Path -LiteralPath $journal)) { Restore (Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json) }
+        if (Test-Path -LiteralPath $journal) { throw 'An installation journal exists. Run uninstall.ps1 before replacing this build.' }
+        $entries = @(Plan $Dll $extensions)
         $state = Snapshot $entries
         [void][IO.Directory]::CreateDirectory($stateDir)
         # Journal publication precedes the first registry write, allowing recovery

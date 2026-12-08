@@ -1,20 +1,63 @@
 name: Build and verify
+
 on:
   push:
-    branches: [master, 'feature/**']
+    branches: [main, master, 'feature/**']
+    tags: ['v[0-9]*']
+  pull_request:
   workflow_dispatch:
+
 permissions:
   contents: read
+
 concurrency:
-  group: verify-${{ github.ref }}
-  cancel-in-progress: true
+  # Let a main build or release tag finish publishing even when another commit arrives.
+  group: verify-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
+
 jobs:
-  portable:
-    runs-on: ubuntu-latest
+  identify:
+    name: Identify release channel and signing policy
+    runs-on: ubuntu-24.04
+    outputs:
+      channel: ${{ steps.identity.outputs.channel }}
+      sign: ${{ steps.identity.outputs.sign }}
+      utc: ${{ steps.identity.outputs.utc }}
+      nightly_date: ${{ steps.identity.outputs.date }}
+      nightly_suffix: ${{ steps.identity.outputs.date && format('-{0}', steps.identity.outputs.date) || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - id: identity
+        run: |
+          sign=false
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            channel=nightly
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            # A hyphen in SemVer build metadata alone does not denote a prerelease.
+            if [[ "${GITHUB_REF_NAME%%+*}" == *-* ]]; then
+              channel=prerelease
+            else
+              channel=stable
+              sign=true
+            fi
+          else
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
+          echo "utc=$utc" >> "$GITHUB_OUTPUT"
+          if [[ "$channel" == nightly ]]; then
+            echo "date=${utc%T*}" >> "$GITHUB_OUTPUT"
+          fi
+
+  portable:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -22,23 +65,34 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - run: bash -n installer/build-msi.sh installer/publish-release.sh
+
   windows-x64:
-    runs-on: windows-2022
+    needs: identify
+    runs-on: windows-2025
+    env:
+      ZIP_ASSET: litematic-preview-windows-x64${{ needs.identify.outputs.nightly_suffix }}.zip
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Verify release tag matches workspace version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          python -c "import os, tomllib; v = tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version']; assert os.environ['GITHUB_REF_NAME'] == 'v' + v, f'Tag {os.environ[\"GITHUB_REF_NAME\"]} must match Cargo.toml version v{v}'"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Prepare vanilla block assets for the Windows package
         shell: pwsh
         run: |
-          $jar = Join-Path $env:RUNNER_TEMP 'minecraft-1.21.1.jar'
-          $pack = Join-Path $env:RUNNER_TEMP 'minecraft-1.21.1.pack'
-          Invoke-WebRequest 'https://piston-data.mojang.com/v1/objects/30c73b1c5da787909b2f73340419fdf13b9def88/client.jar' -OutFile $jar
-          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '499f6897d1837516680f3114072d8106e11c9adcd933fe5cf051b551089b0c99') { throw 'Unexpected Minecraft 1.21.1 client digest' }
+          $jar = Join-Path $env:RUNNER_TEMP 'minecraft-26.3.jar'
+          $pack = Join-Path $env:RUNNER_TEMP 'minecraft-26.3.pack'
+          Invoke-WebRequest 'https://piston-data.mojang.com/v1/objects/e877b6a07acd633fb3bb475002175cec036e7b87/client.jar' -OutFile $jar
+          if ((Get-FileHash $jar -Algorithm SHA256).Hash -ne '4508d006323f24fa02876310c192d739af56516eb259000ac50f0909a68c9a2d') { throw 'Unexpected Minecraft 26.3 client digest' }
           cargo run --locked --release -p litematic-preview -- prepare-assets $jar --output $pack
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "LITEMATIC_ASSET_PACK=$pack" >> $env:GITHUB_ENV
@@ -59,12 +113,17 @@ jobs:
           cargo run --release --locked -p litematic-core --example fixtures -- fixtures
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
-      - name: Validate registration and package
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/castle-sponge.schem
+      - name: Validate registration and stage package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist
+          New-Item -ItemType Directory -Path dist, dist/docs | Out-Null
           Copy-Item target/release/litematic_shell.dll,target/release/litematic-preview.exe,README.md -Destination dist
-          Copy-Item scripts,docs -Destination dist -Recurse
+          Copy-Item scripts -Destination dist -Recurse
+          Copy-Item docs/castle-fast.png,docs/castle-detailed.png,docs/performance.md,docs/benchmark-cpu.csv,docs/benchmark-vulkan.csv -Destination dist/docs
+          $env:GITHUB_SHA | Set-Content -LiteralPath dist/SOURCE-COMMIT.txt -NoNewline
+
           $ext = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Classes\.litematic')
           $ext.SetValue('','Fixture.Open'); $ext.Dispose()
           ./dist/scripts/install.ps1
@@ -72,8 +131,11 @@ jobs:
           if ($association -ne 'Fixture.Open') { throw 'Changed file-open association' }
           $class = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.litematic\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}','','')
           if ($class -ne '{42F71B69-0D5E-48DE-95A4-35EAF6068402}') { throw 'Preview registration failed' }
+          $schem = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.schem\shellex\{e357fccd-a995-4576-b01f-234630154e96}','','')
+          if ($schem -ne '{42F71B69-0D5E-48DE-95A4-35EAF6068401}') { throw '.schem thumbnail registration failed' }
           ./dist/scripts/uninstall.ps1
           if (Test-Path 'HKCU:\Software\Classes\.litematic\shellex') { throw 'Registration rollback failed' }
+          if (Test-Path 'HKCU:\Software\Classes\.schem') { throw '.schem rollback failed' }
           if ([Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\.litematic','','') -ne 'Fixture.Open') { throw 'Lost association during uninstall' }
 
           # Reinstall over existing handlers, then simulate another installer
@@ -87,10 +149,25 @@ jobs:
           ./dist/scripts/uninstall.ps1
           if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$previewKey",'','') -ne 'PriorPreview') { throw 'Lost existing preview registration' }
           if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$thumbKey",'','') -ne 'LaterThumbnail') { throw 'Overwrote newer thumbnail registration' }
-      - uses: actions/upload-artifact@v4
+      - name: Package unsigned Windows ZIP (non-signed builds)
+        if: needs.identify.outputs.sign != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release | Out-Null
+          Compress-Archive -Path dist/* -DestinationPath "release/$env:ZIP_ASSET"
+      - name: Upload unsigned Windows staging tree
+        uses: actions/upload-artifact@v7
         with:
-          name: litematic-preview-windows-x64
+          name: litematic-preview-windows-x64-stage
           path: dist/
+          if-no-files-found: error
+      - name: Upload unsigned Windows ZIP download
+        if: needs.identify.outputs.sign != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ZIP_ASSET }}
+          path: release/${{ env.ZIP_ASSET }}
+          archive: false
           if-no-files-found: error
       - name: Exercise registered handlers as a standard user
         timeout-minutes: 6
@@ -99,3 +176,238 @@ jobs:
           cargo build --release --locked -p litematic-shell --example registered-smoke
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./.github/scripts/test-registered.ps1
+
+  sign-windows-binaries:
+    name: Sign Windows binaries and scripts
+    needs: [identify, windows-x64]
+    if: needs.identify.outputs.sign == 'true'
+    runs-on: windows-2025
+    environment: windows
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ZIP_ASSET: litematic-preview-windows-x64${{ needs.identify.outputs.nightly_suffix }}.zip
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: litematic-preview-windows-x64-stage
+          path: stage
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID || secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID || secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and timestamp DLL, CLI, and PowerShell scripts
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT || 'https://eus.codesigning.azure.net' }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT || 'furryllc-signing' }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE || 'furryllc-production' }}
+          files-folder: ${{ github.workspace }}\stage
+          files-folder-filter: dll,exe,ps1
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify Authenticode signatures and timestamps
+        shell: pwsh
+        run: |
+          foreach ($file in 'stage/litematic_shell.dll','stage/litematic-preview.exe','stage/scripts/install.ps1','stage/scripts/registration.ps1','stage/scripts/uninstall.ps1') {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file
+            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate) {
+              throw "Expected a valid timestamped signature on $file. $($sig.StatusMessage)"
+            }
+          }
+      - name: Package signed Windows ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release | Out-Null
+          Compress-Archive -Path stage/* -DestinationPath "release/$env:ZIP_ASSET"
+      - name: Upload signed staging tree for MSI packaging
+        uses: actions/upload-artifact@v7
+        with:
+          name: litematic-preview-windows-x64-signed-stage
+          path: stage/
+          if-no-files-found: error
+      - name: Upload signed Windows ZIP download
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ZIP_ASSET }}
+          path: release/${{ env.ZIP_ASSET }}
+          archive: false
+          if-no-files-found: error
+
+  msi:
+    name: Build Windows x64 MSI
+    needs: [identify, windows-x64, sign-windows-binaries]
+    if: always() && needs.windows-x64.result == 'success' && (needs.sign-windows-binaries.result == 'success' || needs.sign-windows-binaries.result == 'skipped')
+    runs-on: ubuntu-24.04
+    env:
+      MSI_ASSET: LitematicPreview-x64${{ needs.identify.outputs.nightly_suffix }}.msi
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.identify.outputs.sign == 'true' && 'litematic-preview-windows-x64-signed-stage' || 'litematic-preview-windows-x64-stage' }}
+          path: stage
+      - run: sudo apt-get update && sudo apt-get install -y wixl wixl-data
+      - run: installer/build-msi.sh stage "out/$MSI_ASSET"
+      - name: Upload unsigned MSI for signing
+        if: needs.identify.outputs.sign == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: litematic-preview-windows-x64-msi-unsigned
+          path: out/${{ env.MSI_ASSET }}
+          if-no-files-found: error
+      - name: Upload unsigned MSI download (non-signed builds)
+        if: needs.identify.outputs.sign != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.MSI_ASSET }}
+          path: out/${{ env.MSI_ASSET }}
+          archive: false
+          if-no-files-found: error
+
+  sign-msi:
+    name: Sign Windows x64 MSI
+    needs: [identify, msi]
+    if: needs.identify.outputs.sign == 'true'
+    runs-on: windows-2025
+    environment: windows
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MSI_ASSET: LitematicPreview-x64${{ needs.identify.outputs.nightly_suffix }}.msi
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: litematic-preview-windows-x64-msi-unsigned
+          path: dist
+      - name: Sign in to Azure with GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID || secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID || secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID || secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and timestamp MSI installer
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT || 'https://eus.codesigning.azure.net' }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT || 'furryllc-signing' }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE || 'furryllc-production' }}
+          files: ${{ github.workspace }}\dist\${{ env.MSI_ASSET }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify MSI Authenticode signature and timestamp
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature -LiteralPath "dist/$env:MSI_ASSET"
+          if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate) {
+            throw "Expected a valid timestamped signature on $env:MSI_ASSET. $($sig.StatusMessage)"
+          }
+      - name: Upload signed Windows MSI download
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.MSI_ASSET }}
+          path: dist/${{ env.MSI_ASSET }}
+          archive: false
+          if-no-files-found: error
+
+  msi-install:
+    name: Verify MSI install and uninstall
+    needs: [identify, msi, sign-msi]
+    if: always() && needs.msi.result == 'success' && (needs.sign-msi.result == 'success' || needs.sign-msi.result == 'skipped')
+    runs-on: windows-2025
+    env:
+      MSI_ASSET: LitematicPreview-x64${{ needs.identify.outputs.nightly_suffix }}.msi
+      EXPECT_SIGNED: ${{ needs.identify.outputs.sign }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.MSI_ASSET }}
+          path: dist
+          skip-decompress: true
+      - name: Install, check and uninstall the MSI for the current user
+        shell: pwsh
+        run: |
+          $msiPath = Join-Path $PWD "dist\$env:MSI_ASSET"
+          $log = Join-Path $env:RUNNER_TEMP 'msi.log'
+          if ($env:EXPECT_SIGNED -eq 'true') {
+            $sig = Get-AuthenticodeSignature -LiteralPath $msiPath
+            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate) {
+              throw "Expected a valid timestamped signature on $msiPath. $($sig.StatusMessage)"
+            }
+          }
+          $p = Start-Process msiexec -ArgumentList "/i `"$msiPath`" /qn /l*v `"$log`"" -Wait -PassThru
+          if ($p.ExitCode) { Get-Content $log -Tail 80; throw "msiexec /i exited with $($p.ExitCode)" }
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Litematic Preview'
+          $dll = Join-Path $installDir 'litematic_shell.dll'
+          $cli = Join-Path $installDir 'litematic-preview.exe'
+          if (-not (Test-Path $dll)) { throw 'DLL not installed' }
+          if ($env:EXPECT_SIGNED -eq 'true') {
+            foreach ($bin in $dll, $cli, (Join-Path $installDir 'scripts\registration.ps1')) {
+              $sig = Get-AuthenticodeSignature -LiteralPath $bin
+              if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate) {
+                throw "Expected a valid timestamped signature on installed file $bin. $($sig.StatusMessage)"
+              }
+            }
+          }
+          $server = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\CLSID\{42F71B69-0D5E-48DE-95A4-35EAF6068402}\InprocServer32','','')
+          if ($server -ne $dll) { throw "Preview class points at $server" }
+          foreach ($ext in '.litematic','.schem') {
+            $thumb = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\Software\Classes\$ext\shellex\{e357fccd-a995-4576-b01f-234630154e96}",'','')
+            if ($thumb -ne '{42F71B69-0D5E-48DE-95A4-35EAF6068401}') { throw "$ext thumbnail registration failed" }
+            $class = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\Software\Classes\$ext\shellex\{8895b1c6-b41f-4c1c-a562-0d564250836f}",'','')
+            if ($class -ne '{42F71B69-0D5E-48DE-95A4-35EAF6068402}') { throw "$ext preview registration failed" }
+          }
+          $msi = New-Object -ComObject WindowsInstaller.Installer
+          $code = @($msi.RelatedProducts('{4721EB5E-DBF9-4C9C-B866-AB0053539461}'))[0]
+          if (-not $code) { throw 'Product not registered with Windows Installer' }
+          $p = Start-Process msiexec -ArgumentList "/x $code /qn /l*v `"$log`"" -Wait -PassThru
+          if ($p.ExitCode) { Get-Content $log -Tail 80; throw "msiexec /x exited with $($p.ExitCode)" }
+          if (Test-Path $installDir) { throw 'Install directory left after uninstall' }
+          if (Test-Path 'HKCU:\Software\Classes\.litematic') { throw '.litematic registration left after uninstall' }
+          if (Test-Path 'HKCU:\Software\Classes\.schem') { throw '.schem registration left after uninstall' }
+          if (Test-Path 'HKCU:\Software\Classes\CLSID\{42F71B69-0D5E-48DE-95A4-35EAF6068402}') { throw 'COM class left after uninstall' }
+
+  publish:
+    name: Publish GitHub release
+    needs: [identify, portable, windows-x64, sign-windows-binaries, msi-install]
+    if: >-
+      always() &&
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))) &&
+      needs.portable.result == 'success' &&
+      needs.windows-x64.result == 'success' &&
+      needs.msi-install.result == 'success' &&
+      (needs.sign-windows-binaries.result == 'success' || needs.sign-windows-binaries.result == 'skipped')
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: LitematicPreview-x64${{ needs.identify.outputs.nightly_suffix }}.msi
+          path: dist
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: litematic-preview-windows-x64${{ needs.identify.outputs.nightly_suffix }}.zip
+          path: dist
+          skip-decompress: true
+      - name: Publish packages and SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LITEMATIC_BUILD_CHANNEL: ${{ needs.identify.outputs.channel }}
+          LITEMATIC_NIGHTLY_DATE: ${{ needs.identify.outputs.nightly_date }}
+        run: bash installer/publish-release.sh dist

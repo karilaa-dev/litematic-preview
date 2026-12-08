@@ -10,7 +10,7 @@ $user = $null
 try {
     [void](New-Item -ItemType Directory $stage)
     Copy-Item dist -Destination $stage -Recurse
-    Copy-Item target/release/examples/registered-smoke.exe,fixtures/small.litematic -Destination $stage
+    Copy-Item target/release/examples/registered-smoke.exe,fixtures/small.litematic,fixtures/castle-sponge.schem -Destination $stage
     $script = Join-Path $stage 'exercise.ps1'
     @'
 $ErrorActionPreference = 'Stop'
@@ -36,8 +36,10 @@ if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::
 }
 .\dist\scripts\install.ps1
 try {
-    .\registered-smoke.exe .\small.litematic
-    if ($LASTEXITCODE) { throw "Registered smoke returned $LASTEXITCODE" }
+    foreach ($fixture in '.\small.litematic','.\castle-sponge.schem') {
+        .\registered-smoke.exe $fixture
+        if ($LASTEXITCODE) { throw "Registered smoke returned $LASTEXITCODE for $fixture" }
+    }
 } finally {
     .\dist\scripts\uninstall.ps1
 }
@@ -46,7 +48,7 @@ try {
     $credential = [pscredential]::new("$env:COMPUTERNAME\$name",$secret)
     $stdout = Join-Path $env:RUNNER_TEMP 'registered-shell-out.txt'
     $stderr = Join-Path $env:RUNNER_TEMP 'registered-shell-err.txt'
-    $proc = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -LoadUserProfile -Credential $credential -WorkingDirectory $stage -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ArgumentList '-NoProfile','-NonInteractive','-File',"`"$script`""
+    $proc = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -LoadUserProfile -Credential $credential -WorkingDirectory $stage -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr -ArgumentList '-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',"`"$script`""
     Get-Content $stdout,$stderr
     if ($proc.ExitCode -ne 0) { throw "Standard-user test exited with $($proc.ExitCode)" }
 } finally {
