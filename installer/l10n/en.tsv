@@ -1,0 +1,125 @@
+# English (default) MSI wizard strings.
+# Format: KEY<TAB>TEXT (ASCII-only; embedded as MSI Property defaults).
+# Do not use [ProductName] inside values: MSI formatting is not recursive.
+# Keep {\WixUI_Font_*} style prefixes in the .wxs Control/@Text attributes.
+
+# Common dialog titles and buttons
+LP_SetupTitle	Litematic Preview Setup
+LP_Next	Next
+LP_Back	Back
+LP_Cancel	Cancel
+LP_Install	Install
+LP_Finish	Finish
+LP_Yes	Yes
+LP_No	No
+LP_Ok	OK
+LP_Retry	Retry
+LP_Ignore	Ignore
+LP_Abort	Abort
+LP_Exit	Exit
+LP_Close	Close
+LP_Return	Return
+LP_Change	Change
+LP_Repair	Repair
+LP_Remove	Remove
+LP_Update	Update
+
+# Launch condition shown in UI sequence
+LP_DowngradeError	A newer version of Litematic Preview is already installed.
+
+# CancelDlg and ErrorDlg
+LP_CancelText	Are you sure you want to cancel Litematic Preview installation?
+LP_ErrorInfo	Information text
+
+# PrepareDlg, WelcomeDlg, MaintenanceWelcomeDlg
+LP_WelcomeTitle	Welcome to the Litematic Preview Setup Wizard
+LP_PrepareDesc	Please wait while the Setup Wizard prepares to guide you through the installation.
+LP_WelcomeDesc	The Setup Wizard will install Litematic Preview on your computer. Click Next to continue or Cancel to exit the Setup Wizard.
+LP_WelcomePatchDesc	The Setup Wizard will update Litematic Preview on your computer. Click Next to continue or Cancel to exit the Setup Wizard.
+LP_MaintWelcomeDesc	The Setup Wizard allows you to change the way Litematic Preview features are installed on your computer or to remove it from your computer. Click Next to continue or Cancel to exit the Setup Wizard.
+
+# VcRuntimeDlg
+LP_VcTitle	Install the Microsoft Visual C++ Redistributable
+LP_VcDesc	Litematic Preview needs this free Microsoft component to show previews.
+LP_VcIntro	It isn't installed on this PC yet. It takes about a minute:
+LP_VcStep1	1.  Download and run the installer from Microsoft:
+LP_VcDownloadLink	Download Visual C++ Redistributable (x64)
+LP_VcStep2	2.  When it finishes, come back here and click Next. Setup checks again and continues.
+LP_VcNotFound	Setup still can't find it. Make sure the Microsoft installer has finished, then click Next again.
+LP_VcPageLinkPrefix	Other versions and details:
+LP_VcPageLinkText	Microsoft's Visual C++ download page
+
+# WelcomeEulaDlg
+LP_EulaTitle	Please read the Litematic Preview License Agreement
+LP_EulaAccept	I accept the terms in the License Agreement
+
+# MaintenanceTypeDlg
+LP_MaintTypeTitle	Change, repair, or remove installation
+LP_MaintTypeDesc	Select the operation you wish to perform.
+LP_MaintChangeText	Lets you change the way features are installed.
+LP_MaintChangeDisabled	Litematic Preview has no independently selectable features.
+LP_MaintRepairText	Repairs errors in the most recent installation by fixing missing and corrupt files, shortcuts, and registry entries.
+LP_MaintRepairDisabled	Litematic Preview cannot be repaired.
+LP_MaintRemoveText	Removes Litematic Preview from your computer.
+LP_MaintRemoveDisabled	Litematic Preview cannot be removed.
+
+# VerifyReadyDlg
+LP_ReadyInstallTitle	Ready to install Litematic Preview
+LP_ReadyInstallText	Click Install to begin the installation. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.
+LP_ReadyChangeTitle	Ready to change Litematic Preview
+LP_ReadyChangeText	Click Change to begin the installation. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.
+LP_ReadyRepairTitle	Ready to repair Litematic Preview
+LP_ReadyRepairText	Click Repair to repair the installation of Litematic Preview. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.
+LP_ReadyRemoveTitle	Ready to remove Litematic Preview
+LP_ReadyRemoveText	Click Remove to remove Litematic Preview from your computer. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.
+LP_ReadyUpdateTitle	Ready to update Litematic Preview
+LP_ReadyUpdateText	Click Update to update Litematic Preview on your computer. Click Back to review or change any of your installation settings. Click Cancel to exit the wizard.
+
+# ResumeDlg
+LP_ResumeTitle	Resuming the Litematic Preview Setup Wizard
+LP_ResumeDesc	The Setup Wizard will complete the installation of Litematic Preview on your computer. Click Install to continue or Cancel to exit the Setup Wizard.
+
+# ProgressDlg
+LP_ProgressTitleInstalling	Installing Litematic Preview
+LP_ProgressTextInstalling	Please wait while the Setup Wizard installs Litematic Preview.
+LP_ProgressTitleChanging	Changing Litematic Preview
+LP_ProgressTextChanging	Please wait while the Setup Wizard changes Litematic Preview.
+LP_ProgressTitleRepairing	Repairing Litematic Preview
+LP_ProgressTextRepairing	Please wait while the Setup Wizard repairs Litematic Preview.
+LP_ProgressTitleRemoving	Removing Litematic Preview
+LP_ProgressTextRemoving	Please wait while the Setup Wizard removes Litematic Preview.
+LP_ProgressTitleUpdating	Updating Litematic Preview
+LP_ProgressTextUpdating	Please wait while the Setup Wizard updates Litematic Preview.
+LP_ProgressStatus	Status:
+LP_ProgressBar	Progress
+
+# ExitDialog and InstallLogDlg
+LP_ExitTitle	Completed the Litematic Preview Setup Wizard
+LP_ExitDesc	Click the Finish button to exit the Setup Wizard.
+LP_ExitOptionalText	Explorer thumbnails and the 3D Preview pane (Alt+P) are ready for .litematic and .schem files.
+LP_ExitViewLog	View log...
+LP_LogDialogTitle	Litematic Preview Setup - Log
+LP_LogTitle	Litematic Preview Setup Log
+LP_LogSubtitle	Actions performed during setup:
+LP_LogEmpty	No setup log entries were recorded for this session.
+
+# FatalError and UserExit
+LP_FatalTitle	Litematic Preview Setup Wizard ended prematurely
+LP_FatalDesc	Litematic Preview Setup Wizard ended prematurely because of an error. Your system has not been modified. To install this program at a later time, run Setup Wizard again. Click the Finish button to exit the Setup Wizard.
+LP_UserExitTitle	Litematic Preview Setup Wizard was interrupted
+LP_UserExitDesc	Litematic Preview setup was interrupted. Your system has not been modified. To install this program at a later time, please run the installation again. Click the Finish button to exit the Setup Wizard.
+
+# FilesInUse and MsiRMFilesInUse
+LP_FilesInUseTitle	Files in Use
+LP_FilesInUseDesc	Some files that need to be updated are currently in use.
+LP_FilesInUseText	The following applications are using files that need to be updated by this setup. Close these applications and then click Retry to continue setup or Exit to exit it.
+LP_MsiRMText	The following applications are using files that need to be updated by this setup. You can let Setup Wizard close them and attempt to restart them or reboot the machine later.
+LP_MsiRMUseRM	Close the applications and attempt to restart them.
+LP_MsiRMDontUseRM	Do not close applications. A reboot will be required.
+
+# OutOfDiskDlg, OutOfRbDiskDlg, WaitForCostingDlg
+LP_OutOfDiskTitle	Out of Disk Space
+LP_OutOfDiskDesc	Disk space required for the installation exceeds available disk space.
+LP_OutOfDiskText	The highlighted volumes do not have enough disk space available for the currently selected features. You can remove some files from the highlighted volumes, install fewer features, or select a different destination drive.
+LP_OutOfRbDiskText	The highlighted volumes do not have enough disk space available for the currently selected features. You can remove some files from the highlighted volumes, install fewer features, or select a different destination drive. Alternatively, you may choose to disable the installer's rollback functionality. Disabling rollback prevents the installer from restoring your computer's original state should the installation be interrupted in any way. Click Yes if you wish to take the risk of disabling rollback.
+LP_WaitCostingText	Please wait while the installer finishes determining your disk space requirements.

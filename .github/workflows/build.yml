@@ -135,7 +135,7 @@ jobs:
             if ($pe -notmatch $pattern) { throw "Missing PE property $pattern" }
           }
           $msiPe = & $dumpbin.FullName /headers /exports /dependents target/msi-helper/release/litematic_msi.dll | Out-String
-          foreach ($pattern in 'machine \(x64\)', '\bRegisterShell\b', '\bRollbackRegisterShell\b', '\bUnregisterShell\b', '\bLoadInstallLog\b', '\bDetectVcRuntime\b') {
+          foreach ($pattern in 'machine \(x64\)', '\bRegisterShell\b', '\bRollbackRegisterShell\b', '\bUnregisterShell\b', '\bLoadInstallLog\b', '\bDetectVcRuntime\b', '\bSelectUiLanguage\b') {
             if ($msiPe -notmatch $pattern) { throw "Missing MSI helper PE property $pattern" }
           }
           if ($msiPe -match '(?im)^\s*(?:vcruntime|msvcp|concrt|vcomp)\d+\w*\.dll\s*$') {
@@ -271,6 +271,10 @@ jobs:
           msiinfo export "out/$MSI_ASSET" CustomAction | grep -F 'RollbackUnregisterShell'
           msiinfo export "out/$MSI_ASSET" CustomAction | grep -F 'CommitShell'
           msiinfo export "out/$MSI_ASSET" Control | awk -F'\t' '$1 == "InstallLogDlg" && $2 == "LogList" && $8 == 65543 { found = 1 } END { exit !found }'
+          msiinfo export "out/$MSI_ASSET" InstallUISequence | awk -F'\t' '$1 == "SelectUiLanguage" && $3 == 1 { found = 1 } END { exit !found }'
+          msiinfo export "out/$MSI_ASSET" CustomAction | grep -F 'SelectUiLanguage'
+          msiinfo streams "out/$MSI_ASSET" | grep -F 'Binary.L10nRu'
+          msiinfo export "out/$MSI_ASSET" Control | awk -F'\t' '$1 == "WelcomeEulaDlg" && $2 == "LicenseTextRu" && $3 == "ScrollableText" { found = 1 } END { exit !found }'
           msiinfo export "out/$MSI_ASSET" ActionText | grep -F 'Registering Windows Explorer shell handlers'
           msiinfo export "out/$MSI_ASSET" Dialog | grep -F 'InstallLogDlg'
       - name: Sign and timestamp MSI

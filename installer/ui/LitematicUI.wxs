@@ -1,0 +1,14 @@
+<!-- wixl loads extension files only when something references them by Id, so the
+     product references this UI, which pulls in the stock wizard, our extra step,
+     and the disk/costing dialogs spawned by ControlEvent rows. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Fragment>
+        <UI Id="LitematicUI">
+            <DialogRef Id="VcRuntimeDlg" />
+            <DialogRef Id="OutOfDiskDlg" />
+            <DialogRef Id="OutOfRbDiskDlg" />
+            <DialogRef Id="WaitForCostingDlg" />
+        </UI>
+        <UIRef Id="WixUI_Minimal" />
+    </Fragment>
+</Wix>

@@ -1,0 +1,56 @@
+<!-- Derived from WixUI (wixl-data). Copyright (c) .NET Foundation and contributors. All rights reserved. Licensed under the Microsoft Reciprocal License. See installer/WixUI-LICENSE.txt for full license information. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Fragment>
+        <UI>
+            <Property Id="BURNMSIMODIFY" Secure="yes" />
+            <Property Id="BURNMSIREPAIR" Secure="yes" />
+            <Property Id="BURNMSIUNINSTALL" Secure="yes" />
+
+            <Dialog Id="MaintenanceTypeDlg" Width="370" Height="270" Title="[LP_SetupTitle]">
+
+                <Control Id="ChangeButton" Type="PushButton" X="40" Y="65" Width="96" Height="17" ToolTip="yes" Default="yes" Text="[LP_Change]"
+                    DisableCondition="ARPNOMODIFY OR BURNMSIREPAIR OR BURNMSIUNINSTALL">
+                    <Publish Property="WixUI_InstallMode" Value="Change" />
+                </Control>
+                <Control Id="ChangeText" Type="Text" X="60" Y="85" Width="290" Height="24" NoPrefix="yes" Text="[LP_MaintChangeText]"
+                    HideCondition="ARPNOMODIFY OR BURNMSIREPAIR OR BURNMSIUNINSTALL"
+                    />
+                <Control Id="ChangeDisabledText" Type="Text" X="60" Y="85" Width="290" Height="24" NoPrefix="yes" Text="[LP_MaintChangeDisabled]"
+                    Hidden="yes" ShowCondition="ARPNOMODIFY OR BURNMSIREPAIR OR BURNMSIUNINSTALL"
+                    />
+
+                <Control Id="RepairButton" Type="PushButton" X="40" Y="118" Width="96" Height="17" ToolTip="yes" Text="[LP_Repair]"
+                    DisableCondition="ARPNOREPAIR OR BURNMSIMODIFY OR BURNMSIUNINSTALL">
+                    <Publish Property="WixUI_InstallMode" Value="Repair" />
+                </Control>
+                <Control Id="RepairText" Type="Text" X="60" Y="138" Width="290" Height="30" NoPrefix="yes" Text="[LP_MaintRepairText]"
+                    HideCondition="ARPNOREPAIR OR BURNMSIMODIFY OR BURNMSIUNINSTALL"
+                    />
+                <Control Id="RepairDisabledText" Type="Text" X="60" Y="138" Width="290" Height="30" NoPrefix="yes" Text="[LP_MaintRepairDisabled]"
+                    Hidden="yes" ShowCondition="ARPNOREPAIR OR BURNMSIMODIFY OR BURNMSIUNINSTALL" />
+
+                <Control Id="RemoveButton" Type="PushButton" X="40" Y="171" Width="96" Height="17" ToolTip="yes" Text="[LP_Remove]"
+                    DisableCondition="ARPNOREMOVE OR BURNMSIREPAIR OR BURNMSIMODIFY">
+                    <Publish Property="WixUI_InstallMode" Value="Remove" />
+                </Control>
+                <Control Id="RemoveText" Type="Text" X="60" Y="191" Width="290" Height="24" NoPrefix="yes" Text="[LP_MaintRemoveText]"
+                    HideCondition="ARPNOREMOVE OR BURNMSIREPAIR OR BURNMSIMODIFY"
+                    />
+                <Control Id="RemoveDisabledText" Type="Text" X="60" Y="191" Width="290" Height="24" NoPrefix="yes" Text="[LP_MaintRemoveDisabled]" Hidden="yes"
+                    ShowCondition="ARPNOREMOVE OR BURNMSIREPAIR OR BURNMSIMODIFY"
+                    />
+
+                <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="[LP_Back]" />
+                <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Disabled="yes" Text="[LP_Next]" />
+                <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="[LP_Cancel]">
+                    <Publish Event="SpawnDialog" Value="CancelDlg" />
+                </Control>
+                <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+                <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+                <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+                <Control Id="Title" Type="Text" X="15" Y="6" Width="300" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}[LP_MaintTypeTitle]" />
+                <Control Id="Description" Type="Text" X="20" Y="23" Width="295" Height="20" Transparent="yes" NoPrefix="yes" Text="[LP_MaintTypeDesc]" />
+            </Dialog>
+        </UI>
+    </Fragment>
+</Wix>

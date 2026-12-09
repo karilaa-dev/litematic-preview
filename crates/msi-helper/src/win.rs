@@ -10,12 +10,14 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSTALL_FAILURE, ERROR_INSTALL_USEREXIT,
     ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Storage::FileSystem::GetTempPathW;
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     MsiCloseHandle, MsiCreateRecord, MsiDatabaseOpenViewW, MsiGetActiveDatabase, MsiGetPropertyW,
-    MsiProcessMessage, MsiRecordSetInteger, MsiRecordSetStringW, MsiSetPropertyW, MsiViewClose,
-    MsiViewExecute, MsiViewModify, INSTALLMESSAGE, INSTALLMESSAGE_ACTIONDATA,
-    INSTALLMESSAGE_ACTIONSTART, INSTALLMESSAGE_ERROR, MSIHANDLE, MSIMODIFY_INSERT_TEMPORARY,
+    MsiProcessMessage, MsiRecordReadStream, MsiRecordSetInteger, MsiRecordSetStringW,
+    MsiSetPropertyW, MsiViewClose, MsiViewExecute, MsiViewFetch, MsiViewModify, INSTALLMESSAGE,
+    INSTALLMESSAGE_ACTIONDATA, INSTALLMESSAGE_ACTIONSTART, INSTALLMESSAGE_ERROR, MSIHANDLE,
+    MSIMODIFY_INSERT_TEMPORARY,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{
@@ -31,6 +33,10 @@ use windows_sys::Win32::UI::Shell::{
     FOLDERID_LocalAppData, SHChangeNotify, SHGetKnownFolderPath, KF_FLAG_CREATE, SHCNE_ASSOCCHANGED,
 };
 
+use crate::l10n::{
+    parse_tsv, select_language, UiLanguage, ACTIVE_LANG_PROPERTY, LOG_EMPTY_PROPERTY,
+    OVERRIDE_PROPERTY, RU_BINARY_NAME,
+};
 use crate::log::{wrap_for_listbox, SetupLog, LISTBOX_MAX_CHARS};
 use crate::reg::{
     discard_rollback_point, discard_rollback_points, install_with_progress, normalize_dll_path,
@@ -671,12 +677,15 @@ fn run_load_install_log(install: MSIHANDLE) -> u32 {
         return ERROR_SUCCESS;
     }
 
+    let empty_msg = msi_get_property(install, LOG_EMPTY_PROPERTY)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "No setup log entries were recorded for this session.".to_string());
     let log_path = setup_log_path();
-    let content = fs::read_to_string(&log_path)
-        .unwrap_or_else(|_| "No setup log entries were recorded for this session.\n".to_string());
+    let content = fs::read_to_string(&log_path).unwrap_or_else(|_| format!("{empty_msg}\n"));
     let mut rows = wrap_for_listbox(&content, LISTBOX_MAX_CHARS);
     if rows.is_empty() {
-        rows.push("No setup log entries were recorded for this session.".to_string());
+        rows.push(empty_msg);
     }
 
     let db = MsiHandle(unsafe { MsiGetActiveDatabase(install) });
@@ -816,6 +825,111 @@ pub extern "system" fn DetectVcRuntime(install: MSIHANDLE) -> u32 {
         ERROR_SUCCESS
     })
     .unwrap_or(ERROR_SUCCESS)
+}
+
+const MAX_L10N_STREAM_BYTES: usize = 1024 * 1024;
+
+fn read_binary_stream(install: MSIHANDLE, name: &str) -> Option<Vec<u8>> {
+    let db = MsiHandle(unsafe { MsiGetActiveDatabase(install) });
+    if db.0 == 0 {
+        return None;
+    }
+
+    let query = to_wide("SELECT `Data` FROM `Binary` WHERE `Name` = ?");
+    let mut view_raw: MSIHANDLE = 0;
+    if unsafe { MsiDatabaseOpenViewW(db.0, query.as_ptr(), &mut view_raw) } != ERROR_SUCCESS
+        || view_raw == 0
+    {
+        return None;
+    }
+    let view = MsiHandle(view_raw);
+
+    let params = MsiHandle(unsafe { MsiCreateRecord(1) });
+    if params.0 == 0 {
+        return None;
+    }
+    let wide_name = to_wide(name);
+    if unsafe { MsiRecordSetStringW(params.0, 1, wide_name.as_ptr()) } != ERROR_SUCCESS {
+        return None;
+    }
+    if unsafe { MsiViewExecute(view.0, params.0) } != ERROR_SUCCESS {
+        return None;
+    }
+
+    let mut rec_raw: MSIHANDLE = 0;
+    if unsafe { MsiViewFetch(view.0, &mut rec_raw) } != ERROR_SUCCESS || rec_raw == 0 {
+        unsafe {
+            let _ = MsiViewClose(view.0);
+        }
+        return None;
+    }
+    let rec = MsiHandle(rec_raw);
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut n = chunk.len() as u32;
+        let rc = unsafe { MsiRecordReadStream(rec.0, 1, chunk.as_mut_ptr(), &mut n) };
+        if rc != ERROR_SUCCESS {
+            unsafe {
+                let _ = MsiViewClose(view.0);
+            }
+            return None;
+        }
+        if n == 0 {
+            break;
+        }
+        let read = n as usize;
+        if out.len().saturating_add(read) > MAX_L10N_STREAM_BYTES {
+            unsafe {
+                let _ = MsiViewClose(view.0);
+            }
+            return None;
+        }
+        out.extend_from_slice(&chunk[..read]);
+    }
+    unsafe {
+        let _ = MsiViewClose(view.0);
+    }
+    Some(out)
+}
+
+fn run_select_ui_language(install: MSIHANDLE) -> u32 {
+    let override_prop = msi_get_property(install, OVERRIDE_PROPERTY).ok();
+    let user_ui_lang = unsafe { GetUserDefaultUILanguage() };
+    let selected = select_language(override_prop.as_deref(), user_ui_lang);
+
+    if selected == UiLanguage::English {
+        msi_set_property(install, ACTIVE_LANG_PROPERTY, UiLanguage::English.code());
+        return ERROR_SUCCESS;
+    }
+
+    let Some(bytes) = read_binary_stream(install, RU_BINARY_NAME) else {
+        return ERROR_SUCCESS;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return ERROR_SUCCESS;
+    };
+    let Ok(entries) = parse_tsv(text) else {
+        return ERROR_SUCCESS;
+    };
+    if entries.is_empty() {
+        return ERROR_SUCCESS;
+    }
+
+    for (key, value) in entries {
+        msi_set_property(install, &key, &value);
+    }
+    msi_set_property(install, ACTIVE_LANG_PROPERTY, UiLanguage::Russian.code());
+    ERROR_SUCCESS
+}
+
+/// Immediate action scheduled first in `InstallUISequence`: switches all `LP_*`
+/// wizard properties to Russian when `LITEMATIC_LANG=ru` or the user's Windows
+/// display language is Russian, leaving English defaults otherwise.
+#[no_mangle]
+pub extern "system" fn SelectUiLanguage(install: MSIHANDLE) -> u32 {
+    catch_unwind(|| run_select_ui_language(install)).unwrap_or(ERROR_SUCCESS)
 }
 
 #[no_mangle]
