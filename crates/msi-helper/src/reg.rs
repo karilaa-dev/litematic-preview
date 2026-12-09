@@ -453,11 +453,15 @@ pub fn roll_back(
 }
 
 /// Drops all rollback data once the transaction has committed.
+pub fn discard_rollback_point(local_app_data: &Path, action: &str) {
+    let _ = fs::remove_file(rollback_path(local_app_data, action));
+    remove_dir_if_empty(&local_app_data.join(STATE_DIR_NAME));
+}
+
 pub fn discard_rollback_points(local_app_data: &Path) {
     for action in ["register", "unregister"] {
-        let _ = fs::remove_file(rollback_path(local_app_data, action));
+        discard_rollback_point(local_app_data, action);
     }
-    remove_dir_if_empty(&local_app_data.join(STATE_DIR_NAME));
 }
 
 pub fn journal_paths(local_app_data: &Path) -> (PathBuf, PathBuf) {
@@ -847,6 +851,22 @@ mod tests {
         uninstall_with_progress(&mut reg, tmp.path(), Some(dll), |_| {}).unwrap();
         discard_rollback_points(tmp.path());
         assert!(!tmp.path().join(STATE_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn discarding_a_stale_rollback_point_keeps_the_other_action() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = MemReg::default();
+        save_rollback_point(&reg, tmp.path(), "register").unwrap();
+        save_rollback_point(&reg, tmp.path(), "unregister").unwrap();
+
+        // A value the snapshot recorded as missing, written after the snapshot.
+        let server = format!(r"{CLASSES_KEY}\CLSID\{CLSID_THUMBNAIL}\InprocServer32");
+        reg.set(&server, "", "User.Changed", ValueKind::String);
+        discard_rollback_point(tmp.path(), "register");
+        assert!(!roll_back(&mut reg, tmp.path(), "register").unwrap());
+        assert_eq!(reg.get(&server, ""), Some("User.Changed"));
+        assert!(rollback_path(tmp.path(), "unregister").exists());
     }
 
     #[test]

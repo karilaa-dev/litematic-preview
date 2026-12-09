@@ -31,9 +31,9 @@ use windows_sys::Win32::UI::Shell::{
 
 use crate::log::{wrap_for_listbox, SetupLog, LISTBOX_MAX_CHARS};
 use crate::reg::{
-    discard_rollback_points, install_with_progress, normalize_dll_path, roll_back,
-    save_rollback_point, uninstall_with_progress, InstallError, ReadValue, RegistryBackend,
-    ValueKind, VCRUNTIME_MISSING_MSG,
+    discard_rollback_point, discard_rollback_points, install_with_progress, normalize_dll_path,
+    roll_back, save_rollback_point, uninstall_with_progress, InstallError, ReadValue,
+    RegistryBackend, ValueKind, VCRUNTIME_MISSING_MSG,
 };
 
 const IDCANCEL: i32 = 2;
@@ -720,6 +720,31 @@ pub extern "system" fn RollbackUnregisterShell(install: MSIHANDLE) -> u32 {
         )
     })
     .unwrap_or(ERROR_SUCCESS)
+}
+
+/// Runs in the deferred script before the matching rollback action is scheduled,
+/// so a snapshot left by an earlier transaction (for example one whose commit
+/// actions were skipped) is never replayed by this one.
+fn run_discard(action: &str) -> u32 {
+    catch_unwind(|| {
+        if let Ok(dir) = local_app_data_dir() {
+            if let Ok(_mutex) = MutexGuard::acquire() {
+                discard_rollback_point(&dir, action);
+            }
+        }
+        ERROR_SUCCESS
+    })
+    .unwrap_or(ERROR_SUCCESS)
+}
+
+#[no_mangle]
+pub extern "system" fn DiscardRegisterRollback(_install: MSIHANDLE) -> u32 {
+    run_discard("register")
+}
+
+#[no_mangle]
+pub extern "system" fn DiscardUnregisterRollback(_install: MSIHANDLE) -> u32 {
+    run_discard("unregister")
 }
 
 /// Runs after the transaction commits; rollback data is no longer needed.
