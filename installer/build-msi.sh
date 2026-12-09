@@ -264,6 +264,10 @@ $(for i in $(seq 1 "$n"); do echo "      <ComponentRef Id=\"C$i\"/>"; done)
 
     <!-- Each deferred action saves the prior registry values and journal first;
          its rollback action restores them exactly, and CommitShell discards them. -->
+    <!-- Drop any snapshot an earlier transaction left behind (for example when its
+         commit actions were skipped) before this transaction schedules rollback. -->
+    <CustomAction Id="DiscardUnregisterRollback" BinaryKey="MsiHelperDll" DllEntry="DiscardUnregisterRollback" Execute="deferred" Return="ignore" Impersonate="yes"/>
+    <CustomAction Id="DiscardRegisterRollback" BinaryKey="MsiHelperDll" DllEntry="DiscardRegisterRollback" Execute="deferred" Return="ignore" Impersonate="yes"/>
     <CustomAction Id="RollbackUnregisterShell" BinaryKey="MsiHelperDll" DllEntry="RollbackUnregisterShell" Execute="rollback" Return="ignore" Impersonate="yes"/>
     <CustomAction Id="RollbackRegisterShell" BinaryKey="MsiHelperDll" DllEntry="RollbackRegisterShell" Execute="rollback" Return="ignore" Impersonate="yes"/>
     <CustomAction Id="CommitShell" BinaryKey="MsiHelperDll" DllEntry="CommitShell" Execute="commit" Return="ignore" Impersonate="yes"/>
@@ -278,9 +282,11 @@ $(for i in $(seq 1 "$n"); do echo "      <ComponentRef Id=\"C$i\"/>"; done)
            major upgrades remove the previous version before installing new files
            while remaining inside the Windows Installer rollback transaction. -->
       <RemoveExistingProducts Sequence="1501"/>
+      <Custom Action="DiscardUnregisterRollback" Sequence="3496">REMOVE~="ALL"</Custom>
       <Custom Action="RollbackUnregisterShell" Sequence="3497">REMOVE~="ALL"</Custom>
       <Custom Action="SetUnregisterShellData" Sequence="3498">REMOVE~="ALL"</Custom>
       <Custom Action="UnregisterShell" Sequence="3499">REMOVE~="ALL"</Custom>
+      <Custom Action="DiscardRegisterRollback" Sequence="4001">NOT REMOVE~="ALL"</Custom>
       <Custom Action="RollbackRegisterShell" Sequence="4002">NOT REMOVE~="ALL"</Custom>
       <Custom Action="SetRegisterShellData" Sequence="4003">NOT REMOVE~="ALL"</Custom>
       <Custom Action="RegisterShell" Sequence="4004">NOT REMOVE~="ALL"</Custom>
