@@ -5,6 +5,10 @@ use anyhow::Result;
 use glam::{Mat4, Vec2, Vec3, Vec3Swizzles, Vec4};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// The default view looks 10° below true isometric (35.26°), which shows more
+/// of a build's sides. The thumbnail mesher's view vectors match this pitch.
+pub(crate) const DEFAULT_PITCH: f32 = 0.615_479_7 - std::f32::consts::PI / 18.;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     yaw: f32,
@@ -17,7 +21,7 @@ impl Default for Camera {
     fn default() -> Self {
         Self {
             yaw: std::f32::consts::FRAC_PI_4,
-            pitch: (1.0_f32 / 3.0_f32.sqrt()).asin(),
+            pitch: DEFAULT_PITCH,
             zoom: 1.,
             pan: Vec2::ZERO,
         }
@@ -39,7 +43,7 @@ impl Camera {
         self.zoom = (self.zoom * 1.2_f32.powf(wheel_steps)).clamp(0.05, 32.);
     }
 
-    fn basis(&self) -> (Vec3, Vec3, Vec3) {
+    pub(crate) fn basis(&self) -> (Vec3, Vec3, Vec3) {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         let right = Vec3::new(cy, 0., -sy);

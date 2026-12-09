@@ -37,18 +37,26 @@ impl Mesh {
     }
 }
 
-const EYE: Vec3 = Vec3::new(0.57735026, 0.57735026, 0.57735026);
-const EYE_D: DVec3 = DVec3::new(0.5773502604007721, 0.5773502604007721, 0.5773502604007721);
-const RIGHT: DVec3 = DVec3::new(
+// Thumbnail view basis for `camera::DEFAULT_PITCH` at a 45° yaw. The eye's x and z
+// components are equal and exceed its y component (tan(pitch)·√2 ≤ 1), which the
+// two-cell occlusion in `mesh_dense_grid` relies on.
+pub(crate) const EYE_D: DVec3 =
+    DVec3::new(0.6394705929763181, 0.42679587795225, 0.6394705929763183);
+const EYE: Vec3 = Vec3::new(EYE_D.x as f32, EYE_D.y as f32, EYE_D.z as f32);
+pub(crate) const RIGHT: DVec3 = DVec3::new(
     std::f64::consts::FRAC_1_SQRT_2,
     0.,
     -std::f64::consts::FRAC_1_SQRT_2,
 );
-const UP: DVec3 = DVec3::new(-0.40824829, 0.81649658, -0.40824829);
+pub(crate) const UP: DVec3 = DVec3::new(
+    -0.30179025948250204,
+    0.9043479853258745,
+    -0.3017902594825021,
+);
 const LIGHT_DIR: Vec3 = Vec3::new(0.20, 0.93, 0.30);
 const MAX_QUADS: usize = 160_000;
 const MAX_DENSE_GRID: usize = 4_000_000;
-const MAX_DIAG_TABLE: usize = 262_144;
+const MAX_OCCLUSION_PLANE: usize = 262_144;
 
 /// Fast non-cryptographic hasher for internal sparse voxel maps.
 #[derive(Default)]
@@ -877,24 +885,27 @@ fn mesh_dense_grid(
     let stride_f = view.stride as f64;
     let detailed = mode != MeshMode::Isometric(Quality::Fast);
 
-    let du_stride = gx + gy;
-    let dv_count = gz + gy;
-    let use_diag = mode != MeshMode::Orbit
-        && gy >= 2
-        && gx >= 2
-        && gz >= 2
-        && du_stride.saturating_mul(dv_count) <= MAX_DIAG_TABLE;
-    let mut diag_occ = if use_diag {
-        vec![false; du_stride * dv_count]
+    // A cell is hidden when the cells at (+1, 0, +1) and (+1, +1, +1) are each
+    // opaque or hidden: with EYE = (a, b, a) and b <= a, every sight line from
+    // the cell crosses one of them. Two rolling layers carry this front to back,
+    // through air too, so a floor below a distant roof stays hidden.
+    let plane = gx * gz;
+    let occlusion =
+        mode != MeshMode::Orbit && gy >= 2 && gx >= 2 && gz >= 2 && plane <= MAX_OCCLUSION_PLANE;
+    let (mut blocked, mut blocked_above, mut hidden) = if occlusion {
+        (vec![false; plane], vec![false; plane], vec![false; gx])
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new(), Vec::new())
     };
 
     let mut out = MeshBuilder::with_capacity((gx * gy + gy * gz + gx * gz).min(32_768));
 
-    // Sweep front-to-back relative to EYE = (+1, +1, +1) for diagonal occlusion & Early-Z.
+    // Sweep front-to-back relative to EYE (all components positive) for occlusion & Early-Z.
     for ly in (0..gy).rev() {
         check(cancel)?;
+        if occlusion {
+            std::mem::swap(&mut blocked, &mut blocked_above);
+        }
         let wy_lo = (view.cell_min.y + ly as i64) * view.stride;
         let orig_y = wy_lo.max(view.min.y);
         let scale_y = (wy_lo + view.stride).min(view.max.y) - orig_y;
@@ -903,7 +914,6 @@ fn mesh_dense_grid(
         let y_off = (y0 + ly) * view.full_plane;
         let has_yp = ly + 1 < gy;
         let has_yn = ly > 0;
-        let diag_y_shift = (gy - 1) - ly;
 
         for lz in (0..gz).rev() {
             let wz_lo = (view.cell_min.z + lz as i64) * view.stride;
@@ -914,7 +924,18 @@ fn mesh_dense_grid(
             let row_off = y_off + (z0 + lz) * view.full_sx + x0;
             let has_zp = lz + 1 < gz;
             let has_zn = lz > 0;
-            let diag_row = (lz + diag_y_shift) * du_stride + diag_y_shift;
+            let occ_row = lz * gx;
+            if occlusion {
+                let front = (lz + 1) * gx + 1;
+                for x in 0..gx {
+                    hidden[x] = lz + 1 < gz
+                        && x + 1 < gx
+                        && ly + 1 < gy
+                        && blocked[front + x]
+                        && blocked_above[front + x];
+                }
+                blocked[occ_row..occ_row + gx].copy_from_slice(&hidden);
+            }
 
             let mut lx = gx;
             while lx > 0 {
@@ -937,8 +958,7 @@ fn mesh_dense_grid(
                 let Some(pm) = palette[state].as_ref() else {
                     continue;
                 };
-                let diag_idx = diag_row + lx;
-                if use_diag && pm.within_unit_cube && diag_occ[diag_idx] {
+                if occlusion && pm.within_unit_cube && hidden[lx] {
                     continue;
                 }
                 let wx_lo = (view.cell_min.x + lx as i64) * view.stride;
@@ -946,8 +966,8 @@ fn mesh_dense_grid(
                 let scale_x = (wx_lo + view.stride).min(view.max.x) - orig_x;
                 let full_cell = full_yz && scale_x == view.stride;
 
-                if use_diag && pm.opaque_cube && full_cell {
-                    diag_occ[diag_idx] = true;
+                if occlusion && pm.opaque_cube && full_cell {
+                    blocked[occ_row + lx] = true;
                 }
 
                 let occ_xp = lx + 1 < gx && opaque_cube[view.grid.get(idx + 1)];
@@ -961,7 +981,7 @@ fn mesh_dense_grid(
                 let bx = orig_x as f64 - center.x;
                 let base_sx = bx * RIGHT.x + bz * RIGHT.z;
                 let base_sy = bx * UP.x + by * UP.y + bz * UP.z;
-                let base_eye = (bx + by + bz) * EYE_D.x;
+                let base_eye = bx * EYE_D.x + by * EYE_D.y + bz * EYE_D.z;
 
                 for face in &pm.faces {
                     let culled = match face.cull_dir {
