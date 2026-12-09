@@ -10,7 +10,7 @@ Both images show [*CFK pirate purple elf ship*](docs/examples/cfk-pirate-purple-
 
 ## Install on Windows x64
 
-1. Install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe) if it is not already present on your PC. Both the MSI installer and `scripts\install.ps1` check for it and prompt you to install it if missing.
+1. Install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe) if it is not already present on your PC. If it is missing, the MSI installer adds a setup step with a download link and continues once it is installed; `scripts\install.ps1` stops with the same link.
 2. Download **`LitematicPreview-x64.msi`** from [Releases](https://github.com/karilaa-dev/litematic-preview/releases) (or a **Build and verify** Actions run) and open it. Full `v*` release builds are signed and timestamped with Azure Artifact Signing. It installs for your account only, without administrator rights, into `%LOCALAPPDATA%\Programs\Litematic Preview`.
 3. In Explorer, select **View → Large icons** or **Extra large icons**. Enable **Preview pane** with **Alt+P** and select a `.litematic` or `.schem` file. Explorer's “Always show icons, never thumbnails” setting must be off for generated folder icons.
 

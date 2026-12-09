@@ -207,6 +207,59 @@ cat >"$work/ext/ui/ExitDialog.wxs" <<'EOF'
 </Wix>
 EOF
 
+# Setup step shown before the license when the Visual C++ runtime is missing,
+# in place of a launch-condition message box. Next looks again (DetectVcRuntime)
+# and moves on once the runtime is found; publishing VCRUNTIME_CHECKED afterwards
+# makes Windows Installer re-evaluate the status text's ShowCondition.
+cat >"$work/ext/ui/VcRuntimeDlg.wxs" <<'EOF'
+<!-- Derived from WixUI (wixl-data). Copyright (c) .NET Foundation and contributors. All rights reserved. Licensed under the Microsoft Reciprocal License. See installer/WixUI-LICENSE.txt for full license information. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Fragment>
+        <UI>
+            <Dialog Id="VcRuntimeDlg" Width="370" Height="270" Title="[ProductName] Setup">
+                <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="Next">
+                    <Publish Event="DoAction" Value="DetectVcRuntime" Order="1" />
+                    <Publish Property="VCRUNTIME_CHECKED" Value="1" Order="2" />
+                    <Publish Event="EndDialog" Value="Return" Order="3" Condition="VCRUNTIME_X64_INSTALLED = &quot;#1&quot; OR VCRUNTIME_WOW64_INSTALLED = &quot;#1&quot;" />
+                </Control>
+                <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="Back" />
+                <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+                    <Publish Event="SpawnDialog" Value="CancelDlg" />
+                </Control>
+                <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+                <Control Id="Title" Type="Text" X="20" Y="9" Width="290" Height="15" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}Install the Microsoft Visual C++ Redistributable" />
+                <Control Id="Description" Type="Text" X="20" Y="25" Width="290" Height="15" Transparent="yes" NoPrefix="yes" Text="[ProductName] needs this free Microsoft component to show previews." />
+                <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+                <Control Id="Intro" Type="Text" X="20" Y="56" Width="330" Height="20" NoPrefix="yes" Text="It isn't installed on this PC yet. It takes about a minute:" />
+                <Control Id="Step1" Type="Text" X="20" Y="80" Width="330" Height="12" NoPrefix="yes" Text="1.  Download and run the installer from Microsoft:" />
+                <Control Id="DownloadLink" Type="Hyperlink" X="34" Y="95" Width="316" Height="12" Text="&lt;a href=&quot;https://aka.ms/vc14/vc_redist.x64.exe&quot;&gt;Download Visual C++ Redistributable (x64)&lt;/a&gt;" />
+                <Control Id="Step2" Type="Text" X="20" Y="114" Width="330" Height="20" NoPrefix="yes" Text="2.  When it finishes, come back here and click Next. Setup checks again and continues." />
+                <Control Id="NotFound" Type="Text" X="20" Y="144" Width="330" Height="24" NoPrefix="yes" Hidden="yes" Text="{\WixUI_Font_Title}Setup still can't find it. Make sure the Microsoft installer has finished, then click Next again." ShowCondition="VCRUNTIME_CHECKED = &quot;1&quot;" />
+                <Control Id="PageLink" Type="Hyperlink" X="20" Y="214" Width="330" Height="12" Text="Other versions and details: &lt;a href=&quot;https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist&quot;&gt;Microsoft's Visual C++ download page&lt;/a&gt;" />
+                <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+            </Dialog>
+
+            <InstallUISequence>
+                <Show Dialog="VcRuntimeDlg" Sequence="1294" Condition="NOT Installed AND NOT (VCRUNTIME_X64_INSTALLED = &quot;#1&quot; OR VCRUNTIME_WOW64_INSTALLED = &quot;#1&quot;)" />
+            </InstallUISequence>
+        </UI>
+    </Fragment>
+</Wix>
+EOF
+
+# wixl loads extension files only when something references them by Id, so the
+# product references this UI, which pulls in the stock wizard and our extra step.
+cat >"$work/ext/ui/LitematicUI.wxs" <<'EOF'
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Fragment>
+        <UI Id="LitematicUI">
+            <DialogRef Id="VcRuntimeDlg" />
+        </UI>
+        <UIRef Id="WixUI_Minimal" />
+    </Fragment>
+</Wix>
+EOF
+
 wxs=$work/litematic-preview.wxs
 components . "" root
 [[ -d $stage/third-party-notices ]] && components third-party-notices N notices
@@ -222,14 +275,23 @@ cat >"$wxs" <<EOF
     <MajorUpgrade DowngradeErrorMessage="A newer version of Litematic Preview is already installed."/>
 
     <!-- Require the x64 Visual C++ v14 runtime before installing or upgrading,
-         while always allowing uninstall/maintenance of an existing install. -->
+         while always allowing uninstall/maintenance of an existing install.
+         With the full wizard, VcRuntimeDlg handles a missing runtime as a setup
+         step, so the client-side check is deferred to it through a private
+         property; the execute sequence never sees that property and still
+         enforces the condition, which covers silent and basic-UI installs. -->
     <Property Id="VCRUNTIME_X64_INSTALLED">
       <RegistrySearch Id="VcRuntimeX64" Root="HKLM" Key="SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64" Name="Installed" Type="raw" Win64="yes"/>
     </Property>
     <Property Id="VCRUNTIME_WOW64_INSTALLED">
       <RegistrySearch Id="VcRuntimeWow64" Root="HKLM" Key="SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64" Name="Installed" Type="raw" Win64="no"/>
     </Property>
-    <Condition Message="Litematic Preview requires the Microsoft Visual C++ Redistributable (x64). Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again.">Installed OR VCRUNTIME_X64_INSTALLED = "#1" OR VCRUNTIME_WOW64_INSTALLED = "#1"</Condition>
+    <Condition Message="Litematic Preview requires the Microsoft Visual C++ Redistributable (x64). Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again.">Installed OR VcRuntimeCheckInWizard OR VCRUNTIME_X64_INSTALLED = "#1" OR VCRUNTIME_WOW64_INSTALLED = "#1"</Condition>
+    <CustomAction Id="DeferVcRuntimeCheckToWizard" Property="VcRuntimeCheckInWizard" Value="1"/>
+    <CustomAction Id="DetectVcRuntime" BinaryKey="MsiHelperDll" DllEntry="DetectVcRuntime" Execute="immediate" Return="ignore"/>
+    <InstallUISequence>
+      <Custom Action="DeferVcRuntimeCheckToWizard" Before="LaunchConditions">UILevel = 5</Custom>
+    </InstallUISequence>
 
     <Icon Id="ProductIcon" SourceFile="$(xml "$here/litematic-preview.ico")"/>
     <Property Id="ARPPRODUCTICON" Value="ProductIcon"/>
@@ -293,7 +355,7 @@ $(for i in $(seq 1 "$n"); do echo "      <ComponentRef Id=\"C$i\"/>"; done)
       <Custom Action="CommitShell" Sequence="4005"/>
     </InstallExecuteSequence>
 
-    <UIRef Id="WixUI_Minimal"/>
+    <UIRef Id="LitematicUI"/>
   </Product>
 </Wix>
 EOF
