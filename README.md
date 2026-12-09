@@ -4,14 +4,15 @@ Windows x64 Explorer integration for Minecraft Java `.litematic` (Litematica v5�
 
 | 256 px Explorer thumbnail | Detailed isometric render |
 | --- | --- |
-| <img src="docs/castle-fast.png" width="192" alt="Isometric castle thumbnail with four teal towers"> | <img src="docs/castle-detailed.png" width="320" alt="Larger antialiased render of the same castle"> |
+| <img src="docs/airship-fast.png" width="192" alt="Isometric thumbnail of a wooden airship with purple and pink sails"> | <img src="docs/airship-detailed.png" width="320" alt="Larger antialiased render of the same airship"> |
 
-Both images show the generated medium castle fixture rendered with the embedded Minecraft Java Edition 26.3 block assets.
+Both images show [*CFK pirate purple elf ship*](docs/examples/cfk-pirate-purple-elf-ship.litematic) by maryLeenn, turned 180° to face its sails and rendered with the embedded Minecraft Java Edition 26.4 block assets.
 
 ## Install on Windows x64
 
-1. Download **`LitematicPreview-x64.msi`** from [Releases](https://github.com/karilaa-dev/litematic-preview/releases) (or a **Build and verify** Actions run) and open it. Full `v*` release builds are signed and timestamped with Azure Artifact Signing. It installs for your account only, without administrator rights, into `%LOCALAPPDATA%\Programs\Litematic Preview`.
-2. In Explorer, select **View → Large icons** or **Extra large icons**. Enable **Preview pane** with **Alt+P** and select a `.litematic` or `.schem` file. Explorer's “Always show icons, never thumbnails” setting must be off for generated folder icons.
+1. Install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe) if it is not already present on your PC. Both the MSI installer and `scripts\install.ps1` check for it and prompt you to install it if missing.
+2. Download **`LitematicPreview-x64.msi`** from [Releases](https://github.com/karilaa-dev/litematic-preview/releases) (or a **Build and verify** Actions run) and open it. Full `v*` release builds are signed and timestamped with Azure Artifact Signing. It installs for your account only, without administrator rights, into `%LOCALAPPDATA%\Programs\Litematic Preview`.
+3. In Explorer, select **View → Large icons** or **Extra large icons**. Enable **Preview pane** with **Alt+P** and select a `.litematic` or `.schem` file. Explorer's “Always show icons, never thumbnails” setting must be off for generated folder icons.
 
 | Setup | Installed apps |
 | --- | --- |
@@ -34,24 +35,24 @@ Installation writes the current user's COM class registrations, thumbnail and pr
 
 ### What uninstall restores
 
-Both installers run `scripts\registration.ps1`, which journals prior registry values before writing and rolls back on a failed registry update. Uninstall restores a value only while it still matches this installation, and removes empty keys it created. With the ZIP package, run uninstall before moving the folder or installing a replacement. To roll back versions, uninstall the current build and install the earlier package. Close Explorer preview windows before removing an old DLL. Assets and cached images may be removed separately.
+The MSI performs registration natively inside Windows Installer (without spawning PowerShell), displays live step progress during installation, and offers a **View log...** dialog on completion. The portable ZIP uses `scripts\registration.ps1`. Both share `%LOCALAPPDATA%\LitematicPreview\registration-v1.json`, journaling prior registry values before writing and rolling back on a failed registry update. Uninstall restores a value only while it still matches this installation, and removes empty keys it created. With the ZIP package, run uninstall before moving the folder or installing a replacement. To roll back versions, uninstall the current build and install the earlier package. Close Explorer preview windows before removing an old DLL. Assets and cached images may be removed separately.
 
 ## Minecraft textures
 
-The packaged Explorer DLL and CLI each embed the vanilla Minecraft Java 26.3 block models, blockstates and texture atlas. Both rendering profiles work immediately, offline, without a Minecraft installation. To override the embedded pack, prepare a local client jar or resource-pack ZIP.
+The packaged Explorer DLL and CLI each embed the vanilla Minecraft Java 26.4 block models, blockstates and texture atlas. Both rendering profiles work immediately, offline, without a Minecraft installation. To override the embedded pack, prepare a local client jar or resource-pack ZIP.
 
 ```powershell
-.\litematic-preview.exe prepare-assets "$env:APPDATA\.minecraft\versions\26.3\26.3.jar"
+.\litematic-preview.exe prepare-assets "$env:APPDATA\.minecraft\versions\26.4\26.4.jar"
 ```
 
 Preparation writes a versioned, checksummed pack at `%LOCALAPPDATA%\LitematicPreview\assets.pack`. Imports are local and atomic. Preparing a different archive selects it. Remove the override file to return to the embedded textures. A standalone resource pack can reference missing base-game assets, which use fallback rendering. The importer accepts one archive at a time. Minecraft textures and models are by Mojang Studios.
 
 ## Build and diagnose
 
-Use current stable Rust with the x64 MSVC toolchain and Visual Studio C++ Build Tools on Windows. To embed assets from an installed client jar in a source build, run these commands from the checkout. The private Windows packaging workflow downloads the pinned official 26.3 client, verifies its SHA-256 digest and performs the same two build stages. Plain source builds without an embedded pack use fallback materials.
+Use current stable Rust with the x64 MSVC toolchain and Visual Studio C++ Build Tools on Windows. To embed assets from an installed client jar in a source build, run these commands from the checkout. The private Windows packaging workflow downloads the pinned official 26.4 client, verifies its SHA-256 digest and performs the same two build stages. Plain source builds without an embedded pack use fallback materials.
 
 ```powershell
-$jar = "$env:APPDATA\.minecraft\versions\26.3\26.3.jar"
+$jar = "$env:APPDATA\.minecraft\versions\26.4\26.4.jar"
 $pack = Join-Path $PWD 'target\vanilla.pack'
 cargo run --release --locked -p litematic-preview -- prepare-assets $jar --output $pack
 $env:LITEMATIC_ASSET_PACK = $pack
@@ -60,7 +61,7 @@ cargo build --locked --release --workspace
 .\target\release\litematic-preview.exe render .\example.litematic .\example.png --size 640 --quality detailed
 ```
 
-To build the MSI from a staged package folder (the ZIP's contents), run `installer/build-msi.sh STAGE_DIR LitematicPreview-x64.msi [VERSION]` on Linux with `wixl` from msitools. Raise the version for each release so that Windows Installer upgrades in place.
+To build the MSI from a staged package folder (containing `litematic_shell.dll`, `litematic-preview.exe`, `README.md`, and `installer/litematic_msi.dll`), run `installer/build-msi.sh STAGE_DIR LitematicPreview-x64.msi [VERSION]` on Linux with `wixl` from msitools. Raise the version for each release so that Windows Installer upgrades in place.
 
 The renderer and diagnostic CLI also build on Linux. `render` always generates the build image and prints its cache/backend timings. Windows uses the DX12 or Vulkan wgpu backends. Software GPU emulators (such as WARP or llvmpipe) are skipped by default in favor of the tiled CPU rasterizer; set `LITEMATIC_GPU=software` to force a software graphics adapter or `LITEMATIC_GPU=cpu` to force CPU rasterization. The renderer also falls back to CPU rasterization if graphics initialization or readback fails. The Windows OpenGL backend is excluded because its detached window thread could outlive the DLL. Thumbnail and CLI requests support square output from 1 to 2048 pixels. The 3D pane renders at the viewport aspect ratio, up to 2048 pixels on its longer side. See the [benchmark and fixture commands](docs/performance.md).
 
@@ -69,9 +70,9 @@ The renderer and diagnostic CLI also build on Linux. `render` always generates t
 - **Litematica (`.litematic`):** schematic versions 5–7 with flattened Java block states and Minecraft data version 1519 or later. Coordinates and signed dimensions work across multiple regions; a lexicographically later region replaces an earlier one where they overlap, including with air.
 - **Sponge (`.schem`):** schematic versions 1–3 (as saved by WorldEdit, FastAsyncWorldEdit, and Amulet) with Minecraft data version 1519 or later. Format is detected from NBT contents rather than filename. Pre-1.13 MCEdit `.schematic` files are unsupported.
 - Readers retain unknown block identifiers and properties without running Mojang data migrations.
-- The renderer resolves JSON blockstate variants, multipart conditions, model parents, element/face geometry, rotations, texture references (including 26.3 sprite objects) and common tints. Locally supplied models can represent slabs, stairs, fences and cutout plants. Missing assets use built-in shapes for common blocks and deterministic colors for unknown blocks.
+- The renderer resolves JSON blockstate variants, multipart conditions, model parents, element/face geometry, rotations (including 26.4 blockstate `z` rotations), texture references (including sprite objects) and common tints. Locally supplied models can represent slabs, stairs, fences and cutout plants. Missing assets use built-in shapes for common blocks and deterministic colors for unknown blocks.
 - Prepared texture tiles are 16×16 with nearest sampling. Animated textures use their first frame. Weighted model choices use the first alternative. Biome tints are approximations. Block entities, articulated entities, fluid surfaces, emissive materials, custom mod renderers and layered resource packs have limited or no representation. Fallback stairs are straight. Highly complex, intersecting transparent geometry can show approximate depth ordering.
-- Fast uses directional shading, face culling and batched geometry. Detailed adds a larger geometry budget, contact shading and supersampling through 1024 px. Both first attempt full voxel geometry. Sampling becomes coarser when occupied-cell or emitted-face budgets are exceeded. Sparse regions do not allocate a global bounding volume. Static renders use the same isometric camera and center the projected model faces. The build fills about 97% of the limiting image dimension, with a small inset for tips and edges.
+- Fast uses directional shading, face culling and batched geometry. Detailed adds a larger geometry budget, contact shading and supersampling through 1024 px. Both first attempt full voxel geometry. Sampling becomes coarser when occupied-cell or emitted-face budgets are exceeded. Sparse regions do not allocate a global bounding volume. Static renders and the Preview pane's starting view share one camera: turned 45° and looking down about 25°, 10° lower than true isometric, to show more of a build's sides. Static renders center the projected model faces. The build fills about 97% of the limiting image dimension, with a small inset for tips and edges.
 - Admission limits include 32 MiB compressed, 64 MiB expanded, about 16.8 million total region cells, 1,024 regions and 65,536 distinct states. NBT nesting, palette data, model complexity, overlap work and resource decoding also have limits. Oversized or unsupported files can show an unavailable preview.
 
 ## Preview and cache behavior
@@ -96,7 +97,7 @@ cargo run --release --locked -p litematic-core --example fixtures -- fixtures
 cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
 ```
 
-The Windows workflow builds the x64 DLL, checks its PE exports, and exercises COM activation, DIB pixels/ownership, progressive paints, orbit, pan, zoom, reset, keyboard forwarding, resizing, selection changes and unload through the native harness for both `.litematic` and `.schem` fixtures. It also tests per-user script registration/rollback, standard-user Shell and `prevhost.exe` activation via `registered-smoke`, and MSI install/uninstall. On full `v*` release tags (excluding prereleases and `main` nightlies), the workflow signs the DLL, CLI, PowerShell scripts, and MSI via Azure Artifact Signing (GitHub OIDC in the `windows` environment, using `installer/windows-signing-credential.json`), verifies Authenticode signatures and timestamps, and publishes the signed MSI, ZIP, and `SHA256SUMS` to GitHub Releases. Nightly builds on `main` publish unsigned packages. See the [Build and verify workflow](https://github.com/karilaa-dev/litematic-preview/actions/workflows/build.yml) for CI runs and artifacts.
+The Windows workflow builds the x64 DLL, checks its PE exports, and exercises COM activation, DIB pixels/ownership, progressive paints, orbit, pan, zoom, reset, keyboard forwarding, resizing, selection changes and unload through the native harness for both `.litematic` and `.schem` fixtures. It also tests per-user script registration/rollback, standard-user Shell and `prevhost.exe` activation via `registered-smoke`, and MSI install/uninstall. The Windows job hands its staged files to a Linux packaging job, which builds the ZIP and MSI. On full `v*` release tags (excluding prereleases and `main` nightlies), that job also signs and timestamps the DLLs, CLI, PowerShell scripts and MSI through Azure Artifact Signing, using [jsign](https://github.com/ebourg/jsign) via [`installer/sign.sh`](installer/sign.sh) (GitHub OIDC in the `windows` environment, using `installer/windows-signing-credential.json`). Other builds skip the signing steps and the environment. A clean Windows runner then verifies the Authenticode signatures and timestamps, and the workflow publishes the signed MSI, ZIP and `SHA256SUMS` to GitHub Releases. Nightly builds on `main` publish unsigned packages. See the [Build and verify workflow](https://github.com/karilaa-dev/litematic-preview/actions/workflows/build.yml) for CI runs and artifacts.
 
 The orbit renderer tests check formerly hidden faces, rectangular viewports, pan, zoom and reset on CPU, and compare Vulkan readback with the CPU image. The Windows smoke harness sends input to the native preview child and checks the resulting pixels across three DLL load and unload cycles.
 

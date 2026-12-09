@@ -10,7 +10,7 @@ Build a reusable Rust workspace core using flate2, fastnbt and serde. Support Li
 
 Optional Metadata.PreviewImageData may hold a user screenshot or custom image, including a 140×140 image in the referenced Litematica version. Validate pixel count and channel order before display. Its age, contents and resolution may differ from generated renders. A missing or invalid saved image must allow the normal generated path.
 
-Embed the prepared vanilla Minecraft Java 26.3 block textures and models in the private Windows binaries at build time. Allow a per-user resource pack or client jar to override the embedded defaults. Resolve blockstates, model parents, textures and common variants/multipart models where practical, including slabs, stairs, fences and plants. Provide recognizable fallback colors/models for missing resources and unknown blocks. Keep raw game files out of the source tree. All shell requests must work offline. Document special-model and resource-pack limitations.
+Embed the prepared vanilla Minecraft Java 26.4 block textures and models in the private Windows binaries at build time. Allow a per-user resource pack or client jar to override the embedded defaults. Resolve blockstates, model parents, textures and common variants/multipart models where practical, including slabs, stairs, fences and plants. Provide recognizable fallback colors/models for missing resources and unknown blocks. Keep raw game files out of the source tree. All shell requests must work offline. Document special-model and resource-pack limitations.
 
 ## Rendering and caching
 
