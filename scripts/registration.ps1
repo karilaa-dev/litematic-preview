@@ -93,6 +93,14 @@ function Restore($State) {
     }
 }
 
+function Test-VcRuntimeX64([string]$DllPath) {
+    $dllDir = [IO.Path]::GetDirectoryName($DllPath)
+    if ($dllDir -and (Test-Path -LiteralPath (Join-Path $dllDir 'vcruntime140.dll'))) {
+        return $true
+    }
+    return (Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'vcruntime140.dll'))
+}
+
 $mutex = [Threading.Mutex]::new($false, 'Local\LitematicPreviewRegistration')
 try {
     try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
@@ -102,6 +110,9 @@ try {
     } else {
         $Dll = (Get-Item -LiteralPath $Dll).FullName
         if ([IO.Path]::GetFileName($Dll) -ine 'litematic_shell.dll') { throw 'Expected litematic_shell.dll.' }
+        if (-not (Test-VcRuntimeX64 $Dll)) {
+            throw 'Litematic Preview requires the Microsoft Visual C++ Redistributable (x64). Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again.'
+        }
         # The MSI replaces an earlier ZIP installation instead of failing on it.
         if ($Replace -and (Test-Path -LiteralPath $journal)) { Restore (Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json) }
         if (Test-Path -LiteralPath $journal) { throw 'An installation journal exists. Run uninstall.ps1 before replacing this build.' }
