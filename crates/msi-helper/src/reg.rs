@@ -346,6 +346,120 @@ pub fn write_journal_atomic(
     Ok(())
 }
 
+/// Registry values and journal as they were before one deferred MSI action.
+/// Its rollback action restores them exactly, so a cancelled or failed
+/// transaction keeps an earlier registration (MSI or portable ZIP) intact.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RollbackPoint {
+    state: Journal,
+    journal: Option<String>,
+}
+
+fn rollback_path(local_app_data: &Path, action: &str) -> PathBuf {
+    local_app_data
+        .join(STATE_DIR_NAME)
+        .join(format!("rollback-{action}.json"))
+}
+
+fn all_entries() -> (Vec<String>, Vec<Entry>) {
+    let extensions: Vec<String> = DEFAULT_EXTENSIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    // Only paths and names matter for a snapshot; they do not depend on the library.
+    let entries = plan("", &extensions);
+    (extensions, entries)
+}
+
+fn remove_dir_if_empty(dir: &Path) {
+    if fs::read_dir(dir).is_ok_and(|mut rd| rd.next().is_none()) {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Records the current state before `action` changes anything. Upgrades run
+/// the old product's unregistration and the new registration in one
+/// transaction, so each action keeps its own file.
+pub fn save_rollback_point(
+    reg: &dyn RegistryBackend,
+    local_app_data: &Path,
+    action: &str,
+) -> Result<(), String> {
+    let (state_dir, journal_path) = journal_paths(local_app_data);
+    let (extensions, entries) = all_entries();
+    let point = RollbackPoint {
+        state: snapshot(reg, "", &extensions, &entries)?,
+        journal: match fs::read_to_string(&journal_path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Failed to read registration journal: {e}")),
+        },
+    };
+    let path = rollback_path(local_app_data, action);
+    fs::create_dir_all(&state_dir).map_err(|e| format!("Failed to create state directory: {e}"))?;
+    let tmp = path.with_extension("tmp");
+    let payload = serde_json::to_string(&point)
+        .map_err(|e| format!("Failed to serialize rollback data: {e}"))?;
+    fs::write(&tmp, payload)
+        .and_then(|()| fs::rename(&tmp, &path))
+        .map_err(|e| format!("Failed to save rollback data: {e}"))
+}
+
+/// Restores the state saved for `action`, if any. Returns whether it did.
+pub fn roll_back(
+    reg: &mut dyn RegistryBackend,
+    local_app_data: &Path,
+    action: &str,
+) -> Result<bool, String> {
+    let path = rollback_path(local_app_data, action);
+    let point: RollbackPoint = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("Failed to parse rollback data: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("Failed to read rollback data: {e}")),
+    };
+    let (state_dir, journal_path) = journal_paths(local_app_data);
+    let (_, entries) = all_entries();
+    if entries.len() != point.state.prior.len() {
+        return Err("Invalid rollback data.".to_string());
+    }
+    for (entry, prior) in entries.iter().zip(&point.state.prior).rev() {
+        if prior.exists {
+            let value = prior.value.as_deref().unwrap_or("");
+            reg.write_value(&entry.path, &entry.name, value, prior.kind)?;
+        } else if matches!(
+            reg.read_value(&entry.path, &entry.name),
+            Ok(ReadValue::Present { .. })
+        ) {
+            reg.delete_value(&entry.path, &entry.name)?;
+        }
+    }
+    let mut missing = point.state.missing.clone();
+    missing.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    for key in &missing {
+        reg.delete_key_if_empty(key)?;
+    }
+    match &point.journal {
+        Some(text) => fs::write(&journal_path, text)
+            .map_err(|e| format!("Failed to restore registration journal: {e}"))?,
+        None if journal_path.exists() => fs::remove_file(&journal_path)
+            .map_err(|e| format!("Failed to remove registration journal: {e}"))?,
+        None => {}
+    }
+    let _ = fs::remove_file(&path);
+    remove_dir_if_empty(&state_dir);
+    Ok(true)
+}
+
+/// Drops all rollback data once the transaction has committed.
+pub fn discard_rollback_points(local_app_data: &Path) {
+    for action in ["register", "unregister"] {
+        let _ = fs::remove_file(rollback_path(local_app_data, action));
+    }
+    remove_dir_if_empty(&local_app_data.join(STATE_DIR_NAME));
+}
+
 pub fn journal_paths(local_app_data: &Path) -> (PathBuf, PathBuf) {
     let state_dir = local_app_data.join(STATE_DIR_NAME);
     let journal = state_dir.join(JOURNAL_FILENAME);
@@ -685,6 +799,53 @@ mod tests {
         let err = install_with_progress(&mut reg, tmp.path(), dll, true, |_| true);
         assert!(matches!(err, Err(InstallError::Message(_))));
         assert!(reg.keys.is_empty(), "leftover keys: {:?}", reg.keys);
+        assert!(!tmp.path().join(STATE_DIR_NAME).exists());
+    }
+
+    fn journal_text(tmp: &TempDir) -> Option<String> {
+        fs::read_to_string(journal_paths(tmp.path()).1).ok()
+    }
+
+    #[test]
+    fn rollback_point_restores_a_replaced_zip_install_and_journal() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = MemReg::default();
+        let preview_key = format!(r"{CLASSES_KEY}\.litematic\shellex\{PREVIEW_HANDLER_GUID}");
+        reg.set(&preview_key, "", "PriorPreview", ValueKind::String);
+        let zip_dll = r"C:\Tools\Zip\litematic_shell.dll";
+        let msi_dll = r"C:\Users\Test\AppData\Local\Programs\Litematic Preview\litematic_shell.dll";
+        install_with_progress(&mut reg, tmp.path(), zip_dll, false, |_| true).unwrap();
+        let (keys, journal) = (reg.keys.clone(), journal_text(&tmp));
+
+        // Setup is cancelled after the MSI has taken over the ZIP registration.
+        save_rollback_point(&reg, tmp.path(), "register").unwrap();
+        install_with_progress(&mut reg, tmp.path(), msi_dll, true, |_| true).unwrap();
+        assert!(roll_back(&mut reg, tmp.path(), "register").unwrap());
+        assert_eq!(reg.keys, keys);
+        assert_eq!(journal_text(&tmp), journal);
+        assert!(!rollback_path(tmp.path(), "register").exists());
+        assert!(!roll_back(&mut reg, tmp.path(), "register").unwrap());
+    }
+
+    #[test]
+    fn rollback_point_restores_registration_after_cancelled_uninstall() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = MemReg::default();
+        let dll = r"C:\Users\Test\AppData\Local\Programs\Litematic Preview\litematic_shell.dll";
+        install_with_progress(&mut reg, tmp.path(), dll, true, |_| true).unwrap();
+        let (keys, journal) = (reg.keys.clone(), journal_text(&tmp));
+
+        save_rollback_point(&reg, tmp.path(), "unregister").unwrap();
+        uninstall_with_progress(&mut reg, tmp.path(), Some(dll), |_| {}).unwrap();
+        assert!(reg.keys.is_empty());
+        assert!(roll_back(&mut reg, tmp.path(), "unregister").unwrap());
+        assert_eq!(reg.keys, keys);
+        assert_eq!(journal_text(&tmp), journal);
+
+        // A committed uninstall leaves no state directory behind.
+        save_rollback_point(&reg, tmp.path(), "unregister").unwrap();
+        uninstall_with_progress(&mut reg, tmp.path(), Some(dll), |_| {}).unwrap();
+        discard_rollback_points(tmp.path());
         assert!(!tmp.path().join(STATE_DIR_NAME).exists());
     }
 
