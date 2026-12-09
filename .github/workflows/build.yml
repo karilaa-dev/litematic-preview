@@ -261,7 +261,13 @@ jobs:
           msiinfo export "out/$MSI_ASSET" InstallExecuteSequence | grep -F 'AppSearch'
           msiinfo streams "out/$MSI_ASSET" | grep -F 'Binary.MsiHelperDll'
           msiinfo export "out/$MSI_ASSET" CustomAction | grep -F 'RegisterShell'
-          ! msiinfo export "out/$MSI_ASSET" CustomAction | grep -qi 'powershell'
+          if msiinfo export "out/$MSI_ASSET" CustomAction | grep -qi 'powershell'; then
+            echo 'MSI custom actions must not run PowerShell' >&2
+            exit 1
+          fi
+          msiinfo export "out/$MSI_ASSET" CustomAction | grep -F 'RollbackUnregisterShell'
+          msiinfo export "out/$MSI_ASSET" CustomAction | grep -F 'CommitShell'
+          msiinfo export "out/$MSI_ASSET" Control | awk -F'\t' '$1 == "InstallLogDlg" && $2 == "LogList" && $8 == 65543 { found = 1 } END { exit !found }'
           msiinfo export "out/$MSI_ASSET" ActionText | grep -F 'Registering Windows Explorer shell handlers'
           msiinfo export "out/$MSI_ASSET" Dialog | grep -F 'InstallLogDlg'
       - name: Sign and timestamp MSI

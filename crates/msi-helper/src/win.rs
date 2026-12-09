@@ -31,8 +31,9 @@ use windows_sys::Win32::UI::Shell::{
 
 use crate::log::{wrap_for_listbox, SetupLog, LISTBOX_MAX_CHARS};
 use crate::reg::{
-    install_with_progress, normalize_dll_path, uninstall_with_progress, InstallError, ReadValue,
-    RegistryBackend, ValueKind, VCRUNTIME_MISSING_MSG,
+    discard_rollback_points, install_with_progress, normalize_dll_path, roll_back,
+    save_rollback_point, uninstall_with_progress, InstallError, ReadValue, RegistryBackend,
+    ValueKind, VCRUNTIME_MISSING_MSG,
 };
 
 const IDCANCEL: i32 = 2;
@@ -518,6 +519,12 @@ fn run_register(install: MSIHANDLE) -> u32 {
     };
 
     let mut reg = WinRegistry;
+    if let Err(e) = save_rollback_point(&reg, &local_app_data, "register") {
+        log.push(format!("Error: {e}"));
+        let _ = log.write_to(&setup_log_path());
+        msi_error(install, &e);
+        return ERROR_INSTALL_FAILURE;
+    }
     match install_with_progress(&mut reg, &local_app_data, &dll, true, |step| {
         log.push(step);
         msi_action_data(install, step)
@@ -580,6 +587,9 @@ fn run_unregister(install: MSIHANDLE, action_name: &str, heading: &str, descript
     };
 
     let mut reg = WinRegistry;
+    if let Err(e) = save_rollback_point(&reg, &local_app_data, "unregister") {
+        log.push(format!("Warning: {e}"));
+    }
     match uninstall_with_progress(&mut reg, &local_app_data, expected_dll.as_deref(), |step| {
         log.push(step);
         let _ = msi_action_data(install, step);
@@ -599,6 +609,27 @@ fn run_unregister(install: MSIHANDLE, action_name: &str, heading: &str, descript
         }
     }
 
+    let _ = log.write_to(&setup_log_path());
+    ERROR_SUCCESS
+}
+
+/// Rollback custom actions restore the state their deferred action saved.
+fn run_rollback(install: MSIHANDLE, action: &str, action_name: &str, description: &str) -> u32 {
+    let _ = msi_action_start(install, action_name, description);
+    let mut log = SetupLog::default();
+    log.push(format!("Action: {description}"));
+    let restored = local_app_data_dir().and_then(|dir| {
+        let _mutex = MutexGuard::acquire()?;
+        roll_back(&mut WinRegistry, &dir, action)
+    });
+    match restored {
+        Ok(true) => {
+            notify_shell();
+            log.push("Restored the previous Explorer registration.");
+        }
+        Ok(false) => log.push("No registry changes to roll back."),
+        Err(e) => log.push(format!("Warning: {e}")),
+    }
     let _ = log.write_to(&setup_log_path());
     ERROR_SUCCESS
 }
@@ -668,12 +699,39 @@ pub extern "system" fn RegisterShell(install: MSIHANDLE) -> u32 {
 #[no_mangle]
 pub extern "system" fn RollbackRegisterShell(install: MSIHANDLE) -> u32 {
     catch_unwind(|| {
-        run_unregister(
+        run_rollback(
             install,
+            "register",
             "RollbackRegisterShell",
-            "Action: Roll back Litematic Preview registration",
-            "Rolling back Explorer shell handler registration",
+            "Roll back Litematic Preview registration",
         )
+    })
+    .unwrap_or(ERROR_SUCCESS)
+}
+
+#[no_mangle]
+pub extern "system" fn RollbackUnregisterShell(install: MSIHANDLE) -> u32 {
+    catch_unwind(|| {
+        run_rollback(
+            install,
+            "unregister",
+            "RollbackUnregisterShell",
+            "Restore Litematic Preview registration",
+        )
+    })
+    .unwrap_or(ERROR_SUCCESS)
+}
+
+/// Runs after the transaction commits; rollback data is no longer needed.
+#[no_mangle]
+pub extern "system" fn CommitShell(_install: MSIHANDLE) -> u32 {
+    catch_unwind(|| {
+        if let Ok(dir) = local_app_data_dir() {
+            if let Ok(_mutex) = MutexGuard::acquire() {
+                discard_rollback_points(&dir);
+            }
+        }
+        ERROR_SUCCESS
     })
     .unwrap_or(ERROR_SUCCESS)
 }

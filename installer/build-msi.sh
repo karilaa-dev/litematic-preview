@@ -14,10 +14,12 @@ if (($# < 2 || $# > 3)); then
     exit 1
 fi
 
-command -v wixl >/dev/null 2>&1 || {
-    echo "wixl not found (install msitools on Arch or wixl on Debian/Ubuntu)" >&2
-    exit 1
-}
+for tool in wixl msibuild; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        echo "$tool not found (install msitools on Arch, or wixl and msitools on Debian/Ubuntu)" >&2
+        exit 1
+    }
+done
 
 here=$(cd "$(dirname "$0")" && pwd)
 stage=$(cd "$1" && pwd)
@@ -94,6 +96,7 @@ cp "$here/banner.bmp" "$work/ext/ui/bitmaps/bannrbmp.bmp"
 # Enhance ProgressDlg with live ActionData detail output and ActionText descriptions
 # for both standard Windows Installer stages and our native shell-registration actions.
 cat >"$work/ext/ui/ProgressDlg.wxs" <<'EOF'
+<!-- Derived from WixUI (wixl-data). Copyright (c) .NET Foundation and contributors. All rights reserved. Licensed under the Microsoft Reciprocal License. See installer/WixUI-LICENSE.txt for full license information. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
     <Fragment>
         <UI>
@@ -138,6 +141,7 @@ cat >"$work/ext/ui/ProgressDlg.wxs" <<'EOF'
             <ProgressText Action="RemoveExistingProducts" Template="Application: [1]">Removing earlier version</ProgressText>
             <ProgressText Action="ProcessComponents">Updating component registration</ProgressText>
             <ProgressText Action="RemoveRegistryValues" Template="Key: [1]">Removing installer metadata</ProgressText>
+            <ProgressText Action="RollbackUnregisterShell" Template="[1]">Restoring Explorer shell handler registration</ProgressText>
             <ProgressText Action="UnregisterShell" Template="[1]">Unregistering Windows Explorer shell handlers</ProgressText>
             <ProgressText Action="RemoveFiles" Template="File: [1]">Removing files</ProgressText>
             <ProgressText Action="InstallFiles" Template="File: [1]">Copying new files</ProgressText>
@@ -159,6 +163,7 @@ EOF
 
 # Enhance ExitDialog with a "View log..." button and an in-MSI scrollable InstallLogDlg.
 cat >"$work/ext/ui/ExitDialog.wxs" <<'EOF'
+<!-- Derived from WixUI (wixl-data). Copyright (c) .NET Foundation and contributors. All rights reserved. Licensed under the Microsoft Reciprocal License. See installer/WixUI-LICENSE.txt for full license information. -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
     <Fragment>
         <UI>
@@ -257,8 +262,11 @@ $(for i in $(seq 1 "$n"); do echo "      <ComponentRef Id=\"C$i\"/>"; done)
     <CustomAction Id="SetUnregisterShellData" Property="UnregisterShell" Value="[INSTALLDIR]litematic_shell.dll"/>
     <CustomAction Id="UnregisterShell" BinaryKey="MsiHelperDll" DllEntry="UnregisterShell" Execute="deferred" Return="ignore" Impersonate="yes"/>
 
-    <CustomAction Id="SetRollbackRegisterShellData" Property="RollbackRegisterShell" Value="[INSTALLDIR]litematic_shell.dll"/>
+    <!-- Each deferred action saves the prior registry values and journal first;
+         its rollback action restores them exactly, and CommitShell discards them. -->
+    <CustomAction Id="RollbackUnregisterShell" BinaryKey="MsiHelperDll" DllEntry="RollbackUnregisterShell" Execute="rollback" Return="ignore" Impersonate="yes"/>
     <CustomAction Id="RollbackRegisterShell" BinaryKey="MsiHelperDll" DllEntry="RollbackRegisterShell" Execute="rollback" Return="ignore" Impersonate="yes"/>
+    <CustomAction Id="CommitShell" BinaryKey="MsiHelperDll" DllEntry="CommitShell" Execute="commit" Return="ignore" Impersonate="yes"/>
 
     <CustomAction Id="SetRegisterShellData" Property="RegisterShell" Value="[INSTALLDIR]litematic_shell.dll"/>
     <CustomAction Id="RegisterShell" BinaryKey="MsiHelperDll" DllEntry="RegisterShell" Execute="deferred" Return="check" Impersonate="yes"/>
@@ -270,12 +278,13 @@ $(for i in $(seq 1 "$n"); do echo "      <ComponentRef Id=\"C$i\"/>"; done)
            major upgrades remove the previous version before installing new files
            while remaining inside the Windows Installer rollback transaction. -->
       <RemoveExistingProducts Sequence="1501"/>
+      <Custom Action="RollbackUnregisterShell" Sequence="3497">REMOVE~="ALL"</Custom>
       <Custom Action="SetUnregisterShellData" Sequence="3498">REMOVE~="ALL"</Custom>
       <Custom Action="UnregisterShell" Sequence="3499">REMOVE~="ALL"</Custom>
-      <Custom Action="SetRollbackRegisterShellData" Sequence="4001">NOT REMOVE~="ALL"</Custom>
       <Custom Action="RollbackRegisterShell" Sequence="4002">NOT REMOVE~="ALL"</Custom>
       <Custom Action="SetRegisterShellData" Sequence="4003">NOT REMOVE~="ALL"</Custom>
       <Custom Action="RegisterShell" Sequence="4004">NOT REMOVE~="ALL"</Custom>
+      <Custom Action="CommitShell" Sequence="4005"/>
     </InstallExecuteSequence>
 
     <UIRef Id="WixUI_Minimal"/>
@@ -284,4 +293,7 @@ $(for i in $(seq 1 "$n"); do echo "      <ComponentRef Id=\"C$i\"/>"; done)
 EOF
 mkdir -p "$(dirname "$out")"
 wixl -a x64 --extdir "$work/ext" --ext ui -o "$out" "$wxs"
+# wixl drops Control/@Sorted. Without that bit, Windows Installer shows ListBox
+# rows alphabetically instead of in Order, which scrambles the setup log.
+msibuild "$out" -q "UPDATE \`Control\` SET \`Attributes\` = 65543 WHERE \`Dialog_\` = 'InstallLogDlg' AND \`Control\` = 'LogList'"
 echo "$out ($version)"

@@ -12,4 +12,7 @@ pub mod reg;
 mod win;
 
 #[cfg(windows)]
-pub use win::{LoadInstallLog, RegisterShell, RollbackRegisterShell, UnregisterShell};
+pub use win::{
+    CommitShell, LoadInstallLog, RegisterShell, RollbackRegisterShell, RollbackUnregisterShell,
+    UnregisterShell,
+};
