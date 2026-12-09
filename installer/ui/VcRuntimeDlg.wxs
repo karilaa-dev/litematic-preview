@@ -1,0 +1,37 @@
+<!-- Derived from WixUI (wixl-data). Copyright (c) .NET Foundation and contributors. All rights reserved. Licensed under the Microsoft Reciprocal License. See installer/WixUI-LICENSE.txt for full license information. -->
+<!-- Setup step shown before the license when the Visual C++ runtime is missing,
+     in place of a launch-condition message box. Next looks again (DetectVcRuntime)
+     and moves on once the runtime is found; publishing VCRUNTIME_CHECKED afterwards
+     makes Windows Installer re-evaluate the status text's ShowCondition. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Fragment>
+        <UI>
+            <Dialog Id="VcRuntimeDlg" Width="370" Height="270" Title="[LP_SetupTitle]">
+                <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="[LP_Next]">
+                    <Publish Event="DoAction" Value="DetectVcRuntime" Order="1" />
+                    <Publish Property="VCRUNTIME_CHECKED" Value="1" Order="2" />
+                    <Publish Event="EndDialog" Value="Return" Order="3" Condition="VCRUNTIME_X64_INSTALLED = &quot;#1&quot; OR VCRUNTIME_WOW64_INSTALLED = &quot;#1&quot;" />
+                </Control>
+                <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="[LP_Back]" />
+                <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="[LP_Cancel]">
+                    <Publish Event="SpawnDialog" Value="CancelDlg" />
+                </Control>
+                <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+                <Control Id="Title" Type="Text" X="20" Y="7" Width="295" Height="16" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}[LP_VcTitle]" />
+                <Control Id="Description" Type="Text" X="20" Y="23" Width="295" Height="19" Transparent="yes" NoPrefix="yes" Text="[LP_VcDesc]" />
+                <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+                <Control Id="Intro" Type="Text" X="20" Y="54" Width="330" Height="22" NoPrefix="yes" Text="[LP_VcIntro]" />
+                <Control Id="Step1" Type="Text" X="20" Y="79" Width="330" Height="14" NoPrefix="yes" Text="[LP_VcStep1]" />
+                <Control Id="DownloadLink" Type="Hyperlink" X="34" Y="95" Width="316" Height="16" Text="&lt;a href=&quot;https://aka.ms/vc14/vc_redist.x64.exe&quot;&gt;[LP_VcDownloadLink]&lt;/a&gt;" />
+                <Control Id="Step2" Type="Text" X="20" Y="115" Width="330" Height="28" NoPrefix="yes" Text="[LP_VcStep2]" />
+                <Control Id="NotFound" Type="Text" X="20" Y="148" Width="330" Height="34" NoPrefix="yes" Hidden="yes" Text="{\WixUI_Font_Title}[LP_VcNotFound]" ShowCondition="VCRUNTIME_CHECKED = &quot;1&quot;" />
+                <Control Id="PageLink" Type="Hyperlink" X="20" Y="206" Width="330" Height="22" Text="[LP_VcPageLinkPrefix] &lt;a href=&quot;https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist&quot;&gt;[LP_VcPageLinkText]&lt;/a&gt;" />
+                <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+            </Dialog>
+
+            <InstallUISequence>
+                <Show Dialog="VcRuntimeDlg" Sequence="1294" Condition="NOT Installed AND NOT (VCRUNTIME_X64_INSTALLED = &quot;#1&quot; OR VCRUNTIME_WOW64_INSTALLED = &quot;#1&quot;)" />
+            </InstallUISequence>
+        </UI>
+    </Fragment>
+</Wix>

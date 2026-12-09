@@ -5,6 +5,7 @@
 //! streams progress updates via `MsiProcessMessage`, and populates the in-MSI
 //! installation log dialog.
 
+pub mod l10n;
 pub mod log;
 pub mod reg;
 
@@ -14,5 +15,6 @@ mod win;
 #[cfg(windows)]
 pub use win::{
     CommitShell, DetectVcRuntime, DiscardRegisterRollback, DiscardUnregisterRollback,
-    LoadInstallLog, RegisterShell, RollbackRegisterShell, RollbackUnregisterShell, UnregisterShell,
+    LoadInstallLog, RegisterShell, RollbackRegisterShell, RollbackUnregisterShell,
+    SelectUiLanguage, UnregisterShell,
 };

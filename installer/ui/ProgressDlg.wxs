@@ -1,0 +1,67 @@
+<!-- Derived from WixUI (wixl-data). Copyright (c) .NET Foundation and contributors. All rights reserved. Licensed under the Microsoft Reciprocal License. See installer/WixUI-LICENSE.txt for full license information. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+    <Fragment>
+        <UI>
+            <Dialog Id="ProgressDlg" Width="370" Height="270" Title="[LP_SetupTitle]" Modeless="yes">
+                <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="[LP_Cancel]">
+                    <Publish Event="SpawnDialog" Value="CancelDlg" />
+                </Control>
+                <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+                <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="[LP_Back]" />
+                <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Disabled="yes" Text="[LP_Next]" />
+                <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+                <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+                <Control Id="TextInstalling" Type="Text" X="20" Y="65" Width="330" Height="30" Hidden="yes" NoPrefix="yes" Text="[LP_ProgressTextInstalling]" ShowCondition="NOT Installed OR (Installed AND (RESUME OR Preselected) AND NOT PATCH)" />
+                <Control Id="TitleInstalling" Type="Text" X="20" Y="15" Width="295" Height="15" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\WixUI_Font_Title}[LP_ProgressTitleInstalling]" ShowCondition="NOT Installed OR (Installed AND (RESUME OR Preselected) AND NOT PATCH)" />
+                <Control Id="TextChanging" Type="Text" X="20" Y="65" Width="330" Height="30" Hidden="yes" NoPrefix="yes" Text="[LP_ProgressTextChanging]" ShowCondition="WixUI_InstallMode = &quot;Change&quot;" />
+                <Control Id="TitleChanging" Type="Text" X="20" Y="15" Width="295" Height="15" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\WixUI_Font_Title}[LP_ProgressTitleChanging]" ShowCondition="WixUI_InstallMode = &quot;Change&quot;" />
+                <Control Id="TextRepairing" Type="Text" X="20" Y="65" Width="330" Height="30" Hidden="yes" NoPrefix="yes" Text="[LP_ProgressTextRepairing]" ShowCondition="WixUI_InstallMode = &quot;Repair&quot;" />
+                <Control Id="TitleRepairing" Type="Text" X="20" Y="15" Width="295" Height="15" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\WixUI_Font_Title}[LP_ProgressTitleRepairing]" ShowCondition="WixUI_InstallMode = &quot;Repair&quot;" />
+                <Control Id="TextRemoving" Type="Text" X="20" Y="65" Width="330" Height="30" Hidden="yes" NoPrefix="yes" Text="[LP_ProgressTextRemoving]" ShowCondition="WixUI_InstallMode = &quot;Remove&quot;" />
+                <Control Id="TitleRemoving" Type="Text" X="20" Y="15" Width="295" Height="15" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\WixUI_Font_Title}[LP_ProgressTitleRemoving]" ShowCondition="WixUI_InstallMode = &quot;Remove&quot;" />
+                <Control Id="TextUpdating" Type="Text" X="20" Y="65" Width="330" Height="30" Hidden="yes" NoPrefix="yes" Text="[LP_ProgressTextUpdating]" ShowCondition="WixUI_InstallMode = &quot;Update&quot;" />
+                <Control Id="TitleUpdating" Type="Text" X="20" Y="15" Width="295" Height="15" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\WixUI_Font_Title}[LP_ProgressTitleUpdating]" ShowCondition="WixUI_InstallMode = &quot;Update&quot;" />
+                <!-- ActionText descriptions and ActionData templates are read from static MSI tables by the
+                     execute server and cannot switch language at runtime. Hide the English status/detail lines
+                     when Russian UI is active so the progress screen stays cleanly Russian; full details remain
+                     available via View log on ExitDialog and in verbose msiexec logs. -->
+                <Control Id="StatusLabel" Type="Text" X="20" Y="100" Width="40" Height="10" Text="[LP_ProgressStatus]" HideCondition="LP_LANG = &quot;ru&quot;" />
+                <Control Id="ActionText" Type="Text" X="62" Y="100" Width="288" Height="12" NoPrefix="yes" HideCondition="LP_LANG = &quot;ru&quot;">
+                    <Subscribe Event="ActionText" Attribute="Text" />
+                </Control>
+                <Control Id="ProgressBar" Type="ProgressBar" X="20" Y="116" Width="330" Height="10" ProgressBlocks="yes" Text="[LP_ProgressBar]">
+                    <Subscribe Event="SetProgress" Attribute="Progress" />
+                </Control>
+                <Control Id="ActionData" Type="Text" X="20" Y="134" Width="330" Height="42" NoPrefix="yes" HideCondition="LP_LANG = &quot;ru&quot;">
+                    <Subscribe Event="ActionData" Attribute="Text" />
+                </Control>
+            </Dialog>
+
+            <ProgressText Action="AppSearch" Template="Property: [1]">Checking system prerequisites</ProgressText>
+            <ProgressText Action="FindRelatedProducts" Template="Found application: [1]">Searching for earlier versions</ProgressText>
+            <ProgressText Action="LaunchConditions">Evaluating system requirements</ProgressText>
+            <ProgressText Action="CostInitialize">Computing space requirements</ProgressText>
+            <ProgressText Action="FileCost">Computing space requirements</ProgressText>
+            <ProgressText Action="CostFinalize">Computing space requirements</ProgressText>
+            <ProgressText Action="InstallValidate">Validating install</ProgressText>
+            <ProgressText Action="RemoveExistingProducts" Template="Application: [1]">Removing earlier version</ProgressText>
+            <ProgressText Action="ProcessComponents">Updating component registration</ProgressText>
+            <ProgressText Action="RemoveRegistryValues" Template="Key: [1]">Removing installer metadata</ProgressText>
+            <ProgressText Action="RollbackUnregisterShell" Template="[1]">Restoring Explorer shell handler registration</ProgressText>
+            <ProgressText Action="UnregisterShell" Template="[1]">Unregistering Windows Explorer shell handlers</ProgressText>
+            <ProgressText Action="RemoveFiles" Template="File: [1]">Removing files</ProgressText>
+            <ProgressText Action="InstallFiles" Template="File: [1]">Copying new files</ProgressText>
+            <ProgressText Action="RollbackRegisterShell" Template="[1]">Rolling back Explorer shell handler registration</ProgressText>
+            <ProgressText Action="RegisterShell" Template="[1]">Registering Windows Explorer shell handlers</ProgressText>
+            <ProgressText Action="WriteRegistryValues" Template="Key: [1]">Writing installer metadata</ProgressText>
+            <ProgressText Action="RegisterUser">Registering user</ProgressText>
+            <ProgressText Action="RegisterProduct">Registering product</ProgressText>
+            <ProgressText Action="PublishFeatures">Publishing product features</ProgressText>
+            <ProgressText Action="PublishProduct">Publishing product information</ProgressText>
+
+            <InstallUISequence>
+                <Show Dialog="ProgressDlg" Before="ExecuteAction" Overridable="yes" />
+            </InstallUISequence>
+        </UI>
+    </Fragment>
+</Wix>

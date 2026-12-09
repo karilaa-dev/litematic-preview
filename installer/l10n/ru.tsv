@@ -1,0 +1,126 @@
+# Russian MSI wizard strings.
+# Format: KEY<TAB>TEXT (UTF-8; embedded as Binary stream "L10nRu" and applied
+# at runtime via MsiSetPropertyW by SelectUiLanguage).
+# Do not use [ProductName] inside values: MSI formatting is not recursive.
+# Keep {\WixUI_Font_*} style prefixes in the .wxs Control/@Text attributes.
+
+# Common dialog titles and buttons
+LP_SetupTitle	Установка Litematic Preview
+LP_Next	Далее
+LP_Back	Назад
+LP_Cancel	Отмена
+LP_Install	Установить
+LP_Finish	Готово
+LP_Yes	Да
+LP_No	Нет
+LP_Ok	ОК
+LP_Retry	Повторить
+LP_Ignore	Пропустить
+LP_Abort	Прервать
+LP_Exit	Выход
+LP_Close	Закрыть
+LP_Return	Вернуться
+LP_Change	Изменить
+LP_Repair	Восстановить
+LP_Remove	Удалить
+LP_Update	Обновить
+
+# Launch condition shown in UI sequence
+LP_DowngradeError	Более новая версия Litematic Preview уже установлена.
+
+# CancelDlg and ErrorDlg
+LP_CancelText	Вы действительно хотите отменить установку Litematic Preview?
+LP_ErrorInfo	Информационное сообщение
+
+# PrepareDlg, WelcomeDlg, MaintenanceWelcomeDlg
+LP_WelcomeTitle	Добро пожаловать в мастер установки Litematic Preview
+LP_PrepareDesc	Подождите, пока мастер установки подготовится к работе.
+LP_WelcomeDesc	Мастер установки установит Litematic Preview на ваш компьютер. Нажмите «Далее», чтобы продолжить, или «Отмена», чтобы выйти.
+LP_WelcomePatchDesc	Мастер установки обновит Litematic Preview на вашем компьютере. Нажмите «Далее», чтобы продолжить, или «Отмена», чтобы выйти.
+LP_MaintWelcomeDesc	Мастер установки позволяет изменить параметры установки Litematic Preview или удалить программу с компьютера. Нажмите «Далее», чтобы продолжить, или «Отмена», чтобы выйти.
+
+# VcRuntimeDlg
+LP_VcTitle	Установите распространяемый пакет Microsoft Visual C++
+LP_VcDesc	Бесплатный компонент Microsoft, нужный для Litematic Preview.
+LP_VcIntro	Он ещё не установлен на этом компьютере. Установка займёт около минуты:
+LP_VcStep1	1.  Скачайте и запустите установщик с сайта Microsoft:
+LP_VcDownloadLink	Скачать распространяемый пакет Visual C++ (x64)
+LP_VcStep2	2.  После завершения вернитесь сюда и нажмите «Далее». Мастер проверит наличие пакета и продолжит установку.
+LP_VcNotFound	Мастер всё ещё не обнаружил пакет. Убедитесь, что установщик Microsoft завершил работу, и снова нажмите «Далее».
+LP_VcPageLinkPrefix	Другие версии и подробности:
+LP_VcPageLinkText	страница загрузки Microsoft Visual C++
+
+# WelcomeEulaDlg
+LP_EulaTitle	Прочтите лицензионное соглашение Litematic Preview
+LP_EulaAccept	Я принимаю условия лицензионного соглашения
+
+# MaintenanceTypeDlg
+LP_MaintTypeTitle	Изменение, восстановление или удаление
+LP_MaintTypeDesc	Выберите действие, которое нужно выполнить.
+LP_MaintChangeText	Позволяет изменить установленные компоненты.
+LP_MaintChangeDisabled	У Litematic Preview нет отдельно выбираемых компонентов.
+LP_MaintRepairText	Устраняет ошибки последней установки, восстанавливая отсутствующие или повреждённые файлы, ярлыки и записи реестра.
+LP_MaintRepairDisabled	Восстановление Litematic Preview недоступно.
+LP_MaintRemoveText	Удаляет Litematic Preview с вашего компьютера.
+LP_MaintRemoveDisabled	Удаление Litematic Preview недоступно.
+
+# VerifyReadyDlg
+LP_ReadyInstallTitle	Всё готово к установке Litematic Preview
+LP_ReadyInstallText	Нажмите «Установить», чтобы начать установку. Нажмите «Назад», чтобы вернуться к предыдущему шагу, или «Отмена», чтобы выйти из мастера.
+LP_ReadyChangeTitle	Всё готово к изменению Litematic Preview
+LP_ReadyChangeText	Нажмите «Изменить», чтобы начать изменение установки. Нажмите «Назад», чтобы вернуться к предыдущему шагу, или «Отмена», чтобы выйти из мастера.
+LP_ReadyRepairTitle	Всё готово к восстановлению Litematic Preview
+LP_ReadyRepairText	Нажмите «Восстановить», чтобы восстановить установку Litematic Preview. Нажмите «Назад», чтобы вернуться к предыдущему шагу, или «Отмена», чтобы выйти из мастера.
+LP_ReadyRemoveTitle	Всё готово к удалению Litematic Preview
+LP_ReadyRemoveText	Нажмите «Удалить», чтобы удалить Litematic Preview с вашего компьютера. Нажмите «Назад», чтобы вернуться к предыдущему шагу, или «Отмена», чтобы выйти из мастера.
+LP_ReadyUpdateTitle	Всё готово к обновлению Litematic Preview
+LP_ReadyUpdateText	Нажмите «Обновить», чтобы обновить Litematic Preview на вашем компьютере. Нажмите «Назад», чтобы вернуться к предыдущему шагу, или «Отмена», чтобы выйти из мастера.
+
+# ResumeDlg
+LP_ResumeTitle	Возобновление работы мастера установки Litematic Preview
+LP_ResumeDesc	Мастер установки завершит установку Litematic Preview на ваш компьютер. Нажмите «Установить», чтобы продолжить, или «Отмена», чтобы выйти.
+
+# ProgressDlg
+LP_ProgressTitleInstalling	Установка Litematic Preview
+LP_ProgressTextInstalling	Подождите, пока мастер установки установит Litematic Preview.
+LP_ProgressTitleChanging	Изменение Litematic Preview
+LP_ProgressTextChanging	Подождите, пока мастер установки изменит Litematic Preview.
+LP_ProgressTitleRepairing	Восстановление Litematic Preview
+LP_ProgressTextRepairing	Подождите, пока мастер установки восстановит Litematic Preview.
+LP_ProgressTitleRemoving	Удаление Litematic Preview
+LP_ProgressTextRemoving	Подождите, пока мастер установки удалит Litematic Preview.
+LP_ProgressTitleUpdating	Обновление Litematic Preview
+LP_ProgressTextUpdating	Подождите, пока мастер установки обновит Litematic Preview.
+LP_ProgressStatus	Состояние:
+LP_ProgressBar	Выполнение
+
+# ExitDialog and InstallLogDlg
+LP_ExitTitle	Работа мастера установки Litematic Preview завершена
+LP_ExitDesc	Нажмите кнопку «Готово», чтобы выйти из мастера установки.
+LP_ExitOptionalText	Эскизы в Проводнике и 3D-область просмотра (Alt+P) готовы для файлов .litematic и .schem.
+LP_ExitViewLog	Просмотр журнала...
+LP_LogDialogTitle	Установка Litematic Preview — журнал
+LP_LogTitle	Журнал установки Litematic Preview
+LP_LogSubtitle	Действия, выполненные во время установки:
+LP_LogEmpty	Для этого сеанса записи в журнале установки отсутствуют.
+
+# FatalError and UserExit
+LP_FatalTitle	Работа мастера установки Litematic Preview прервана
+LP_FatalDesc	Работа мастера установки Litematic Preview была прервана из-за ошибки. Изменения в систему не внесены. Чтобы установить программу позже, запустите мастер установки повторно. Нажмите кнопку «Готово», чтобы выйти.
+LP_UserExitTitle	Установка Litematic Preview была прервана
+LP_UserExitDesc	Установка Litematic Preview была прервана. Изменения в систему не внесены. Чтобы установить программу позже, запустите установку повторно. Нажмите кнопку «Готово», чтобы выйти из мастера установки.
+
+# FilesInUse and MsiRMFilesInUse
+LP_FilesInUseTitle	Используемые файлы
+LP_FilesInUseDesc	Некоторые файлы, которые нужно обновить, сейчас используются.
+LP_FilesInUseText	Следующие приложения используют файлы, которые необходимо обновить. Закройте их и нажмите «Повторить», чтобы продолжить, или «Выход», чтобы прервать установку.
+LP_MsiRMText	Следующие приложения используют файлы, которые необходимо обновить. Мастер установки может закрыть их и попытаться перезапустить позже, либо потребуется перезагрузка компьютера.
+LP_MsiRMUseRM	Закрыть приложения и попытаться перезапустить их.
+LP_MsiRMDontUseRM	Не закрывать приложения. Потребуется перезагрузка.
+
+# OutOfDiskDlg, OutOfRbDiskDlg, WaitForCostingDlg
+LP_OutOfDiskTitle	Недостаточно места на диске
+LP_OutOfDiskDesc	Для установки требуется больше места, чем доступно на диске.
+LP_OutOfDiskText	На выделенных дисках недостаточно свободного места для выбранных компонентов. Удалите лишние файлы с выделенных дисков, выберите меньше компонентов или укажите другой диск.
+LP_OutOfRbDiskText	На выделенных дисках недостаточно свободного места. Освободите место на диске или отключите откат установки. При отключении отката установщик не сможет вернуть систему в исходное состояние в случае прерывания установки. Нажмите «Да», если готовы отключить откат.
+LP_WaitCostingText	Подождите, пока установщик определит требования к свободному месту на диске.
