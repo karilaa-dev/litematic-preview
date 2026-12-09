@@ -19,9 +19,11 @@ use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ,
-    KEY_SET_VALUE, KEY_WRITE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_SUBKEY_WOW6432KEY,
+    RRF_SUBKEY_WOW6464KEY,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
@@ -377,6 +379,33 @@ fn has_vcruntime_x64(dll_path: &Path) -> bool {
         }
     }
     false
+}
+
+/// The key the Visual C++ v14 x64 redistributable writes `Installed = 1` under.
+/// The installer's AppSearch reads the same value from both registry views.
+const VCRUNTIME_X64_KEY: &str = r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64";
+
+fn vcruntime_x64_registered() -> bool {
+    let key = to_wide(VCRUNTIME_X64_KEY);
+    let name = to_wide("Installed");
+    [RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY]
+        .into_iter()
+        .any(|view| {
+            let mut value: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let rc = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    key.as_ptr(),
+                    name.as_ptr(),
+                    RRF_RT_REG_DWORD | view,
+                    null_mut(),
+                    (&mut value as *mut u32).cast::<c_void>(),
+                    &mut size,
+                )
+            };
+            rc == ERROR_SUCCESS && value == 1
+        })
 }
 
 fn notify_shell() {
@@ -770,6 +799,21 @@ pub extern "system" fn UnregisterShell(install: MSIHANDLE) -> u32 {
             "Action: Uninstall Litematic Preview",
             "Unregistering Windows Explorer shell handlers",
         )
+    })
+    .unwrap_or(ERROR_SUCCESS)
+}
+
+/// Immediate action behind the Visual C++ runtime setup step: looks again after
+/// the user installs the redistributable, so the wizard can move on without
+/// restarting. Sets `VCRUNTIME_X64_INSTALLED` the way AppSearch would, which the
+/// execute sequence's launch condition then sees.
+#[no_mangle]
+pub extern "system" fn DetectVcRuntime(install: MSIHANDLE) -> u32 {
+    catch_unwind(|| {
+        if vcruntime_x64_registered() {
+            msi_set_property(install, "VCRUNTIME_X64_INSTALLED", "#1");
+        }
+        ERROR_SUCCESS
     })
     .unwrap_or(ERROR_SUCCESS)
 }

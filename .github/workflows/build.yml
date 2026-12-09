@@ -135,7 +135,7 @@ jobs:
             if ($pe -notmatch $pattern) { throw "Missing PE property $pattern" }
           }
           $msiPe = & $dumpbin.FullName /headers /exports /dependents target/msi-helper/release/litematic_msi.dll | Out-String
-          foreach ($pattern in 'machine \(x64\)', '\bRegisterShell\b', '\bRollbackRegisterShell\b', '\bUnregisterShell\b', '\bLoadInstallLog\b') {
+          foreach ($pattern in 'machine \(x64\)', '\bRegisterShell\b', '\bRollbackRegisterShell\b', '\bUnregisterShell\b', '\bLoadInstallLog\b', '\bDetectVcRuntime\b') {
             if ($msiPe -notmatch $pattern) { throw "Missing MSI helper PE property $pattern" }
           }
           if ($msiPe -match '(?im)^\s*(?:vcruntime|msvcp|concrt|vcomp)\d+\w*\.dll\s*$') {
@@ -258,6 +258,9 @@ jobs:
           installer/build-msi.sh stage "out/$MSI_ASSET"
           msiinfo export "out/$MSI_ASSET" RegLocator | grep -F 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64'
           msiinfo export "out/$MSI_ASSET" LaunchCondition | grep -F 'VCRUNTIME_X64_INSTALLED = "#1"'
+          msiinfo export "out/$MSI_ASSET" InstallUISequence | grep -F 'VcRuntimeDlg'
+          msiinfo export "out/$MSI_ASSET" ControlEvent | awk -F'\t' '$1 == "VcRuntimeDlg" && $3 == "DoAction" && $4 == "DetectVcRuntime" { found = 1 } END { exit !found }'
+          msiinfo export "out/$MSI_ASSET" Control | awk -F'\t' '$1 == "VcRuntimeDlg" && $3 == "Hyperlink" && $10 ~ /aka\.ms\/vc14\/vc_redist\.x64\.exe/ { found = 1 } END { exit !found }'
           msiinfo export "out/$MSI_ASSET" InstallExecuteSequence | grep -F 'AppSearch'
           msiinfo streams "out/$MSI_ASSET" | grep -F 'Binary.MsiHelperDll'
           msiinfo export "out/$MSI_ASSET" CustomAction | grep -F 'RegisterShell'

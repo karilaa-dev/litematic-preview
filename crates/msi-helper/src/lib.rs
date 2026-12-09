@@ -13,6 +13,6 @@ mod win;
 
 #[cfg(windows)]
 pub use win::{
-    CommitShell, DiscardRegisterRollback, DiscardUnregisterRollback, LoadInstallLog, RegisterShell,
-    RollbackRegisterShell, RollbackUnregisterShell, UnregisterShell,
+    CommitShell, DetectVcRuntime, DiscardRegisterRollback, DiscardUnregisterRollback,
+    LoadInstallLog, RegisterShell, RollbackRegisterShell, RollbackUnregisterShell, UnregisterShell,
 };
