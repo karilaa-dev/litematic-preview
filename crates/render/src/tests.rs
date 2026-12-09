@@ -243,6 +243,67 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
     assert!(Assets::read(&destination).is_err());
 }
 
+#[cfg(feature = "prepare-assets")]
+#[test]
+fn blockstate_z_rotation_flips_upward_variants() {
+    // Minecraft 26.4 icicles point up through a variant-level "z": 180.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("resources.zip");
+    let destination = dir.path().join("assets.pack");
+    let mut z = ZipWriter::new(File::create(&source).unwrap());
+    for (path, json) in [
+        (
+            "blockstates/spike.json",
+            r#"{"variants":{"dir=down":{"model":"demo:block/spike"},"dir=up":{"model":"demo:block/spike","z":180}}}"#,
+        ),
+        (
+            "models/block/spike.json",
+            r##"{"textures":{"all":"demo:paint/blue"},"elements":[{"from":[6,8,6],"to":[10,16,10],"faces":{"up":{"texture":"#all","cullface":"up"}}}]}"##,
+        ),
+    ] {
+        z.start_file(format!("assets/demo/{path}"), SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(json.as_bytes()).unwrap();
+    }
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer
+            .write_image_data(&[30u8, 160, 230, 255].repeat(16 * 16))
+            .unwrap();
+    }
+    z.start_file(
+        "assets/demo/textures/paint/blue.png",
+        SimpleFileOptions::default(),
+    )
+    .unwrap();
+    z.write_all(&png_bytes).unwrap();
+    z.finish().unwrap();
+    prepare_assets(&source, &destination).unwrap();
+    let assets = Assets::read(&destination).unwrap();
+    let mut spike = state("demo:spike");
+    for (dir, normal_y, cull, y_range) in [
+        ("down", 1., [0, 1, 0], 0.5..=1.),
+        ("up", -1., [0, -1, 0], 0.0..=0.5),
+    ] {
+        spike.properties.insert("dir".into(), dir.into());
+        let model = assets.model(&spike);
+        assert_eq!(model.faces.len(), 1, "{dir}");
+        let face = &model.faces[0];
+        assert!((face.normal.y - normal_y).abs() < 1e-5, "{dir}");
+        assert_eq!(face.cull, Some(cull), "{dir}");
+        assert!(
+            face.points
+                .iter()
+                .all(|p| y_range.contains(&((p.y * 1e4).round() / 1e4))),
+            "{dir}"
+        );
+    }
+}
+
 #[test]
 fn fallback_distinguishes_building_materials_without_textures() {
     use crate::model::base_color;
@@ -372,8 +433,8 @@ fn default_asset_revision_matches_the_loaded_atlas() {
 fn orbit_exposes_occluded_blocks_and_preserves_rectangular_viewport() {
     let renderer = cpu(Assets::fallback());
     let cancel = AtomicBool::new(false);
-    // Two blocks overlap along the thumbnail sight line. Look from exactly the
-    // opposite direction to see the formerly hidden block and its three back faces.
+    // The front block covers the centre of the thumbnail view. Look from exactly
+    // the opposite direction to see the formerly hidden block and its back faces.
     let mut scene = line(&["minecraft:blue_wool", "minecraft:red_wool"]);
     let region = &mut scene.regions[0];
     region.size = [2; 3];
@@ -396,7 +457,7 @@ fn orbit_exposes_occluded_blocks_and_preserves_rectangular_viewport() {
     let mut camera = Camera::default();
     camera.orbit(
         std::f32::consts::PI / 0.008,
-        -2. * (1.0_f32 / 3.0_f32.sqrt()).asin() / 0.008,
+        -2. * camera::DEFAULT_PITCH / 0.008,
     );
     let blue = center(&render(camera));
     assert!(blue[2] > blue[0] && blue[3] == 255);
@@ -475,4 +536,115 @@ fn gpu_orbit_matches_software_after_camera_resize_and_mesh_changes() {
             gpu.name
         );
     }
+}
+
+#[test]
+fn thumbnail_basis_matches_the_default_camera() {
+    let (right, up, eye) = Camera::default().basis();
+    for (actual, expected) in [(right, mesh::RIGHT), (up, mesh::UP), (eye, mesh::EYE_D)] {
+        assert!((actual.as_dvec3() - expected).abs().max_element() < 1e-6);
+    }
+    // The two-cell occlusion needs equal x/z eye components no smaller than y.
+    assert!((mesh::EYE_D.x - mesh::EYE_D.z).abs() < 1e-12 && mesh::EYE_D.y <= mesh::EYE_D.x);
+}
+
+/// A hollow stone shell with an optional gold block sealed inside, offset so
+/// its interior is not on any single grid diagonal from the shell.
+fn sealed_shell(n: u32, inner: bool) -> Scene {
+    let mut scene = line(&["minecraft:stone", "minecraft:gold_block"]);
+    let mut blocks = vec![0u8; (n * n * n) as usize];
+    for y in 0..n {
+        for z in 0..n {
+            for x in 0..n {
+                let edge = |v| v == 0 || v == n - 1;
+                let i = ((y * n + z) * n + x) as usize;
+                if edge(x) || edge(y) || edge(z) {
+                    blocks[i] = 1;
+                } else if inner && (x, y, z) == (2, n / 2, n - 3) {
+                    blocks[i] = 2;
+                }
+            }
+        }
+    }
+    scene.regions[0].size = [n; 3];
+    scene.regions[0].blocks = Blocks::U8(blocks);
+    scene
+}
+
+#[test]
+fn thumbnail_occlusion_drops_sealed_interiors_and_matches_the_unculled_view() {
+    let r = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    for q in [Quality::Fast, Quality::Detailed] {
+        let quads = |inner| {
+            r.mesh(&sealed_shell(9, inner), q, &cancel)
+                .unwrap()
+                .vertices
+                .len()
+                / 4
+        };
+        assert_eq!(quads(true), quads(false), "{q:?}");
+    }
+
+    // A deterministic jumble with overhangs, gaps, glass and partial blocks.
+    let names = [
+        "minecraft:stone",
+        "minecraft:glass",
+        "minecraft:oak_slab",
+        "minecraft:red_wool",
+    ];
+    let mut scene = line(&names);
+    let n = 14u32;
+    let mut seed = 0x2545_f491_u32;
+    let blocks = (0..n * n * n)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            if seed % 7 < 3 {
+                0
+            } else {
+                (seed % 4 + 1) as u8
+            }
+        })
+        .collect();
+    scene.regions[0].size = [n; 3];
+    scene.regions[0].blocks = Blocks::U8(blocks);
+    let size = 160;
+    let fixed = r
+        .render(
+            &r.mesh(&scene, Quality::Detailed, &cancel).unwrap(),
+            size,
+            Quality::Detailed,
+            &cancel,
+        )
+        .unwrap();
+    let orbit = r.orbit_mesh(&scene, &cancel).unwrap();
+    let free = r
+        .render_view(
+            &orbit,
+            Camera::default(),
+            [size; 2],
+            Quality::Detailed,
+            &cancel,
+        )
+        .unwrap();
+    let differing = fixed
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(free.rgba.as_chunks::<4>().0)
+        .filter(|(a, b)| {
+            a.iter()
+                .zip(*b)
+                .map(|(x, y)| x.abs_diff(*y) as u32)
+                .sum::<u32>()
+                > 48
+        })
+        .count();
+    assert!(
+        differing * 200 < (size * size) as usize,
+        "{differing} pixels differ"
+    );
 }
