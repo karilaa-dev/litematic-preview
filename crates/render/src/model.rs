@@ -132,6 +132,7 @@ pub(crate) struct Face {
 pub(crate) struct Model {
     pub faces: Vec<Face>,
     pub opaque_cube: bool,
+    pub full_cube: bool,
     pub within_unit_cube: bool,
 }
 
@@ -331,6 +332,7 @@ impl Assets {
         }
         let mut faces = Vec::new();
         let mut opaque_cube = false;
+        let mut full_cube = false;
         let mut within_unit_cube = true;
         for item in instances.into_iter().take(64) {
             if item.x % 90 != 0 || item.y % 90 != 0 || item.z % 90 != 0 {
@@ -493,15 +495,16 @@ impl Assets {
                         color,
                     });
                 }
-                opaque_cube |= lo == Vec3::ZERO
-                    && hi == Vec3::splat(16.)
-                    && rotation == Mat3::IDENTITY
-                    && all_opaque;
+                let is_full =
+                    lo == Vec3::ZERO && hi == Vec3::splat(16.) && rotation == Mat3::IDENTITY;
+                full_cube |= is_full;
+                opaque_cube |= is_full && all_opaque;
             }
         }
         (!faces.is_empty()).then_some(Model {
             faces,
             opaque_cube,
+            full_cube,
             within_unit_cube,
         })
     }
@@ -513,6 +516,7 @@ impl Assets {
         Model {
             faces,
             opaque_cube: color[3] == 255,
+            full_cube: true,
             within_unit_cube: true,
         }
     }
@@ -558,6 +562,7 @@ impl Assets {
         let mut faces = Vec::new();
         let mut add = |a: [f32; 3], b: [f32; 3]| cube(a.into(), b.into(), color, tile, &mut faces);
         let mut opaque_cube = false;
+        let mut full_cube = false;
         let prop = |k: &str| state.properties.get(k).map(String::as_str).unwrap_or("");
         if name.ends_with("_slab") && prop("type") != "double" {
             let y = if prop("type") == "top" { 0.5 } else { 0. };
@@ -602,6 +607,7 @@ impl Assets {
             add([0.; 3], [1., 0.0625, 1.]);
         } else {
             add([0.; 3], [1.; 3]);
+            full_cube = true;
             opaque_cube = color[3] == 255 && self.alpha_of(tile) == Alpha::Solid;
         }
         if tile == 0 && name == "grass_block" {
@@ -630,6 +636,7 @@ impl Assets {
         Model {
             faces,
             opaque_cube,
+            full_cube,
             within_unit_cube: true,
         }
     }

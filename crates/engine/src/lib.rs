@@ -21,7 +21,7 @@ use std::{
 
 pub const MAX_SIDE: u32 = 2048;
 pub const MAX_INPUT: usize = litematic_core::MAX_COMPRESSED_BYTES;
-const RENDER_VERSION: &str = concat!("isometric-5/", env!("CARGO_PKG_VERSION"));
+const RENDER_VERSION: &str = concat!("isometric-7/", env!("CARGO_PKG_VERSION"));
 
 pub fn asset_path() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
@@ -113,7 +113,7 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 impl Gate {
     fn enter(&self, priority: bool, cancel: &AtomicBool) -> Result<Permit<'_>> {
         let mut q = self.state.lock().unwrap();
-        ensure!(q.waiting < 32, "render queue is full");
+        ensure!(q.waiting < 256, "render queue is full");
         q.waiting += 1;
         q.previews += usize::from(priority);
         while !cancel.load(Ordering::Acquire) && (q.busy || (!priority && q.previews != 0)) {
@@ -363,8 +363,8 @@ impl Engine {
         let key = image_key_bytes(&source, &revision, quality, size);
         let mut times = Timings::default();
         // Prevhost and the thumbnail surrogate may be different processes.
-        // Probe common icon sizes before queuing preview work behind a renderer.
-        let sizes = [size, 256, 96, 128, 48, 64, 32, 512];
+        // Probe common icon sizes (largest first) before queuing preview work behind a renderer.
+        let sizes = [size, 768, 512, 256, 128, 96, 64, 48, 32];
         for (idx, &side) in if quick { &sizes[..] } else { &sizes[..1] }
             .iter()
             .enumerate()

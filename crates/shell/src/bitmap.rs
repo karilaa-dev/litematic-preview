@@ -27,8 +27,7 @@ fn dimensions(image: &Image) -> Result<(i32, i32)> {
     Ok((image.width as i32, image.height as i32))
 }
 
-// Explorer and the preview backdrop both take premultiplied BGRA with the
-// input's top-down rows.
+// Preview backdrop compositing takes premultiplied BGRA with top-down rows.
 fn convert(src: &[u8], dst: &mut [u8]) {
     for (r, w) in src
         .as_chunks::<4>()
@@ -54,6 +53,29 @@ fn convert(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+// IThumbnailProvider::GetThumbnail with WTSAT_ARGB matches Windows' native PNG
+// thumbnail provider: top-down straight (non-premultiplied) BGRA. Filling fully
+// transparent pixels with white (255, 255, 255, 0) keeps them transparent when
+// alpha is preserved (PNG/BMP thumbcache) and prevents black squares if Windows
+// 11's thumbcache drops alpha while downscaling a larger cached tier to JPEG.
+fn convert_thumbnail(src: &[u8], dst: &mut [u8]) {
+    for (r, w) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        if r[3] == 0 {
+            *w = [255, 255, 255, 0];
+        } else {
+            w[0] = r[2];
+            w[1] = r[1];
+            w[2] = r[0];
+            w[3] = r[3];
+        }
+    }
+}
+
 pub(crate) fn thumbnail(image: &Image) -> Result<HBITMAP> {
     let (width, height) = dimensions(image)?;
     let mut ptr = null_mut();
@@ -66,7 +88,7 @@ pub(crate) fn thumbnail(image: &Image) -> Result<HBITMAP> {
             None,
             0,
         )?;
-        convert(
+        convert_thumbnail(
             &image.rgba,
             std::slice::from_raw_parts_mut(ptr.cast(), image.rgba.len()),
         );
@@ -142,27 +164,66 @@ impl Frame {
 pub(crate) const BG_GRAY: u8 = 96;
 pub(crate) const LABEL_COLOR: u32 = 0x00F0F0F0;
 
-/// Paint a `width` × `height` BGRA canvas: flat medium gray, then `frame`
-/// scaled (nearest) into `dst` = (x, y, w, h).
-pub(crate) fn backdrop(width: i32, height: i32, frame: Option<(&Frame, [i32; 4])>) -> Vec<u8> {
+/// Paint a `width` × `height` BGRA canvas into `out` (reusing its allocation):
+/// flat medium gray, then `frame` composited into `dst` = (x, y, w, h).
+pub(crate) fn backdrop_into(
+    out: &mut Vec<u8>,
+    width: i32,
+    height: i32,
+    frame: Option<(&Frame, [i32; 4])>,
+) {
     let (cw, ch) = (width.max(1) as usize, height.max(1) as usize);
-    let mut out = vec![0u8; cw * ch * 4];
+    let len = cw * ch * 4;
+    out.resize(len, 0);
     let bg = [BG_GRAY, BG_GRAY, BG_GRAY, 255];
+    let bg_u32 = u32::from(BG_GRAY);
+
+    // 1:1 fast path for full-viewport interactive frames: single linear pass,
+    // zero per-pixel coordinate division or temporary index table allocation.
+    if let Some((f, [0, 0, w, h])) = frame {
+        if w as usize == cw && h as usize == ch && f.width == w && f.height == h {
+            for (s, px) in f
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                let a = s[3];
+                if a == 255 {
+                    *px = [s[0], s[1], s[2], 255];
+                } else if a == 0 {
+                    *px = bg;
+                } else {
+                    let inv = 255 - u32::from(a);
+                    let v = bg_u32 * inv + 128;
+                    let bg_contrib = (v + (v >> 8)) >> 8;
+                    *px = [
+                        (u32::from(s[0]) + bg_contrib).min(255) as u8,
+                        (u32::from(s[1]) + bg_contrib).min(255) as u8,
+                        (u32::from(s[2]) + bg_contrib).min(255) as u8,
+                        255,
+                    ];
+                }
+            }
+            return;
+        }
+    }
+
     for px in out.as_chunks_mut::<4>().0 {
         *px = bg;
     }
     let Some((f, [x0, y0, w, h])) =
         frame.filter(|(f, [_, _, w, h])| *w > 0 && *h > 0 && f.width > 0 && f.height > 0)
     else {
-        return out;
+        return;
     };
-    let bg_u32 = u32::from(BG_GRAY);
     let x_start = x0.max(0).min(cw as i32) as usize;
     let x_end = (x0 + w).max(0).min(cw as i32) as usize;
     let y_start = y0.max(0).min(ch as i32) as usize;
     let y_end = (y0 + h).max(0).min(ch as i32) as usize;
     if x_start >= x_end || y_start >= y_end {
-        return out;
+        return;
     }
     let src_x: Vec<usize> = (x_start..x_end)
         .map(|x| ((x as i64 - x0 as i64) * f.width as i64 / w as i64) as usize)
@@ -191,6 +252,14 @@ pub(crate) fn backdrop(width: i32, height: i32, frame: Option<(&Frame, [i32; 4])
             }
         }
     }
+}
+
+/// Paint a `width` × `height` BGRA canvas: flat medium gray, then `frame`
+/// scaled (nearest) into `dst` = (x, y, w, h).
+#[cfg(test)]
+pub(crate) fn backdrop(width: i32, height: i32, frame: Option<(&Frame, [i32; 4])>) -> Vec<u8> {
+    let mut out = Vec::new();
+    backdrop_into(&mut out, width, height, frame);
     out
 }
 
@@ -331,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn dib_rows_are_top_down_and_alpha_is_premultiplied() {
+    fn dib_rows_are_top_down_and_thumbnail_uses_straight_bgra() {
         let image = Image {
             width: 1,
             height: 3,
@@ -351,11 +420,14 @@ mod tests {
             );
             assert_eq!(dib.dsBm.bmBitsPixel, 32);
             let pixels = std::slice::from_raw_parts(dib.dsBm.bmBits as *const u8, 12);
-            assert_eq!(pixels, [16, 64, 128, 128, 56, 34, 12, 255, 0, 0, 0, 0]);
+            assert_eq!(
+                pixels,
+                [32, 128, 255, 128, 56, 34, 12, 255, 255, 255, 255, 0]
+            );
             let dc = CreateCompatibleDC(None);
             let old = SelectObject(dc, bitmap.into());
             // COLORREF is 0x00bbggrr. Sample the rows with GDI's logical coordinates.
-            assert_eq!(GetPixel(dc, 0, 0), COLORREF(0x00104080));
+            assert_eq!(GetPixel(dc, 0, 0), COLORREF(0x002080ff));
             assert_eq!(GetPixel(dc, 0, 1), COLORREF(0x0038220c));
             SelectObject(dc, old);
             let _ = DeleteDC(dc);

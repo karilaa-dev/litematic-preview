@@ -4,6 +4,7 @@
 //! solid/gradient shading, and a reusable worker pool joined cleanly on drop.
 use crate::{
     assets::{Assets, WIDTH},
+    camera::Projection,
     check,
     mesh::{Mesh, Vertex},
 };
@@ -233,6 +234,46 @@ struct PrimSetup {
     flags: u8,
 }
 
+#[derive(Clone, Copy)]
+struct ScreenTransform {
+    x: [f32; 4],
+    y: [f32; 4],
+    z: [f32; 4],
+}
+
+impl ScreenTransform {
+    fn from_projection(proj: &Projection, half: [f32; 2]) -> Self {
+        let m = proj.transform.transpose();
+        let rx = m.x_axis;
+        let ry = m.y_axis;
+        let rz = m.z_axis;
+        Self {
+            x: [
+                rx.x * half[0],
+                rx.y * half[0],
+                rx.z * half[0],
+                (rx.w + 1.0) * half[0],
+            ],
+            y: [
+                -ry.x * half[1],
+                -ry.y * half[1],
+                -ry.z * half[1],
+                (1.0 - ry.w) * half[1],
+            ],
+            z: [rz.x, rz.y, rz.z, rz.w],
+        }
+    }
+
+    #[inline(always)]
+    fn map(&self, p: [f32; 3]) -> [f32; 3] {
+        [
+            self.x[0] * p[0] + self.x[1] * p[1] + self.x[2] * p[2] + self.x[3],
+            self.y[0] * p[0] + self.y[1] * p[1] + self.y[2] * p[2] + self.y[3],
+            self.z[0] * p[0] + self.z[1] * p[1] + self.z[2] * p[2] + self.z[3],
+        ]
+    }
+}
+
 struct BinCtx<'a> {
     vertices: &'a [Vertex],
     half: [f32; 2],
@@ -241,6 +282,21 @@ struct BinCtx<'a> {
     tex_h: f32,
     tile_s: usize,
     tiles_x: usize,
+    transform: Option<ScreenTransform>,
+}
+
+impl BinCtx<'_> {
+    #[inline(always)]
+    fn screen_pos(&self, p: [f32; 3]) -> [f32; 3] {
+        match self.transform {
+            Some(t) => t.map(p),
+            None => [
+                (p[0] + 1.0) * self.half[0],
+                (1.0 - p[1]) * self.half[1],
+                p[2],
+            ],
+        }
+    }
 }
 
 struct TileTarget<'a> {
@@ -274,13 +330,13 @@ fn div255_round(v: u32) -> u8 {
 #[inline]
 fn build_plane(
     verts: [&Vertex; 3],
-    xy: [[f32; 2]; 3],
+    xyz: [[f32; 3]; 3],
     origin_xy: [f32; 2],
     inv_area: f32,
     tex_size: [f32; 2],
     is_flat: bool,
 ) -> Plane {
-    let [[ax, ay], [bx, by], [cx, cy]] = xy;
+    let [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = xyz;
     let [v0, v1, v2] = verts;
     let de1_dx = (cy - ay) * inv_area;
     let de1_dy = (ax - cx) * inv_area;
@@ -297,7 +353,7 @@ fn build_plane(
         (f0 + df_dx * ox + df_dy * oy, df_dx, df_dy)
     };
 
-    let (z_0, dz_dx, dz_dy) = interp(v0.p[2], v1.p[2], v2.p[2]);
+    let (z_0, dz_dx, dz_dy) = interp(az, bz, cz);
     let (u_0, du_dx, du_dy) = interp(
         v0.uv[0] * tex_size[0],
         v1.uv[0] * tex_size[0],
@@ -393,42 +449,37 @@ fn make_prim(
     )
 }
 
+enum QuadResult {
+    Emit(PrimSetup, Option<ColorGrad>),
+    Skip,
+    Split,
+}
+
 /// Try to set up a parallelogram quad `[v0, v1, v2, v3]` as a single primitive.
 fn try_build_quad(
     verts: [&Vertex; 4],
     ctx: &BinCtx<'_>,
     layer: u8,
-) -> Option<(PrimSetup, Option<ColorGrad>)> {
+    backface_cull: bool,
+) -> QuadResult {
     let [v0, v1, v2, v3] = verts;
-    let ax = (v0.p[0] + 1.0) * ctx.half[0];
-    let ay = (1.0 - v0.p[1]) * ctx.half[1];
-    let bx = (v1.p[0] + 1.0) * ctx.half[0];
-    let by = (1.0 - v1.p[1]) * ctx.half[1];
-    let cx = (v2.p[0] + 1.0) * ctx.half[0];
-    let cy = (1.0 - v2.p[1]) * ctx.half[1];
-    let dx = (v3.p[0] + 1.0) * ctx.half[0];
-    let dy = (1.0 - v3.p[1]) * ctx.half[1];
+    let [ax, ay, az] = ctx.screen_pos(v0.p);
+    let [bx, by, bz] = ctx.screen_pos(v1.p);
+    let [cx, cy, cz] = ctx.screen_pos(v2.p);
+    let [dx, dy, dz] = ctx.screen_pos(v3.p);
 
     if (ax + cx - bx - dx).abs() > 1e-3 || (ay + cy - by - dy).abs() > 1e-3 {
-        return None;
-    }
-    if (v0.p[2] + v2.p[2] - v1.p[2] - v3.p[2]).abs() > 1e-5
-        || (v0.uv[0] + v2.uv[0] - v1.uv[0] - v3.uv[0]).abs() > 1e-5
-        || (v0.uv[1] + v2.uv[1] - v1.uv[1] - v3.uv[1]).abs() > 1e-5
-    {
-        return None;
-    }
-    for c in 0..4 {
-        if i16::from(v0.color[c]) + i16::from(v2.color[c])
-            != i16::from(v1.color[c]) + i16::from(v3.color[c])
-        {
-            return None;
-        }
+        return QuadResult::Split;
     }
 
     let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-    if area.abs() < 1e-7 {
-        return None;
+    if backface_cull {
+        // Screen Y points down, so clip-space front-facing CCW (`perp_dot > 0`) has `area < 0`.
+        if area >= -1e-7 {
+            return QuadResult::Skip;
+        }
+    } else if area.abs() < 1e-7 {
+        return QuadResult::Skip;
     }
 
     let min_x = ax.min(bx).min(cx).min(dx).floor().max(0.0);
@@ -436,13 +487,27 @@ fn try_build_quad(
     let max_x = ax.max(bx).max(cx).max(dx).ceil().min(ctx.samples[0]);
     let max_y = ay.max(by).max(cy).max(dy).ceil().min(ctx.samples[1]);
     if min_x >= max_x || min_y >= max_y {
-        return None;
+        return QuadResult::Skip;
+    }
+
+    if (az + cz - bz - dz).abs() > 1e-5
+        || (v0.uv[0] + v2.uv[0] - v1.uv[0] - v3.uv[0]).abs() > 1e-5
+        || (v0.uv[1] + v2.uv[1] - v1.uv[1] - v3.uv[1]).abs() > 1e-5
+    {
+        return QuadResult::Split;
+    }
+    for c in 0..4 {
+        if i16::from(v0.color[c]) + i16::from(v2.color[c])
+            != i16::from(v1.color[c]) + i16::from(v3.color[c])
+        {
+            return QuadResult::Split;
+        }
     }
 
     let is_flat = v0.color == v1.color && v0.color == v2.color;
     let plane = build_plane(
         [v0, v1, v2],
-        [[ax, ay], [bx, by], [cx, cy]],
+        [[ax, ay, az], [bx, by, bz], [cx, cy, cz]],
         [min_x, min_y],
         area.recip(),
         [ctx.tex_w, ctx.tex_h],
@@ -464,30 +529,33 @@ fn try_build_quad(
     }
     pts.rotate_left(top);
 
-    Some(make_prim(
+    let (setup, grad) = make_prim(
         [min_x, min_y, max_x, max_y],
         pts,
         plane,
         v0.color,
         layer | 4,
-    ))
+    );
+    QuadResult::Emit(setup, grad)
 }
 
 fn build_tri(
     verts: [&Vertex; 3],
     ctx: &BinCtx<'_>,
     layer: u8,
+    backface_cull: bool,
 ) -> Option<(PrimSetup, Option<ColorGrad>)> {
     let [v0, v1, v2] = verts;
-    let ax = (v0.p[0] + 1.0) * ctx.half[0];
-    let ay = (1.0 - v0.p[1]) * ctx.half[1];
-    let bx = (v1.p[0] + 1.0) * ctx.half[0];
-    let by = (1.0 - v1.p[1]) * ctx.half[1];
-    let cx = (v2.p[0] + 1.0) * ctx.half[0];
-    let cy = (1.0 - v2.p[1]) * ctx.half[1];
+    let [ax, ay, az] = ctx.screen_pos(v0.p);
+    let [bx, by, bz] = ctx.screen_pos(v1.p);
+    let [cx, cy, cz] = ctx.screen_pos(v2.p);
 
     let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-    if area.abs() < 1e-7 {
+    if backface_cull {
+        if area >= -1e-7 {
+            return None;
+        }
+    } else if area.abs() < 1e-7 {
         return None;
     }
 
@@ -502,7 +570,7 @@ fn build_tri(
     let is_flat = v0.color == v1.color && v0.color == v2.color;
     let plane = build_plane(
         verts,
-        [[ax, ay], [bx, by], [cx, cy]],
+        [[ax, ay, az], [bx, by, bz], [cx, cy, cz]],
         [min_x, min_y],
         area.recip(),
         [ctx.tex_w, ctx.tex_h],
@@ -1361,6 +1429,7 @@ fn setup_index_range(
     ctx: &BinCtx<'_>,
     indices: &[u32],
     layer: u8,
+    backface_cull: bool,
     out: &mut SetupOut,
     cancel: &AtomicBool,
 ) -> Result<()> {
@@ -1399,7 +1468,7 @@ fn setup_index_range(
             let t0 = tris[i];
             let t1 = tris[i + 1];
             if t0[0] == t1[0] && t0[2] == t1[1] {
-                if let Some((setup, grad)) = try_build_quad(
+                match try_build_quad(
                     [
                         &ctx.vertices[t0[0] as usize],
                         &ctx.vertices[t0[1] as usize],
@@ -1408,10 +1477,18 @@ fn setup_index_range(
                     ],
                     ctx,
                     layer,
+                    backface_cull,
                 ) {
-                    emit(setup, grad)?;
-                    i += 2;
-                    continue;
+                    QuadResult::Emit(setup, grad) => {
+                        emit(setup, grad)?;
+                        i += 2;
+                        continue;
+                    }
+                    QuadResult::Skip => {
+                        i += 2;
+                        continue;
+                    }
+                    QuadResult::Split => {}
                 }
             }
         }
@@ -1424,6 +1501,7 @@ fn setup_index_range(
             ],
             ctx,
             layer,
+            backface_cull,
         ) {
             emit(setup, grad)?;
         }
@@ -1432,8 +1510,10 @@ fn setup_index_range(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_tiled(
     mesh: &Mesh,
+    view: Option<&Projection>,
     assets: &Assets,
     pool_cell: Option<&OnceLock<WorkerPool>>,
     size: [u32; 2],
@@ -1449,6 +1529,7 @@ fn draw_tiled(
     }
 
     let samples = size.map(|n| (n * scale) as f32);
+    let half = samples.map(|n| n * 0.5);
     let tex_h = assets.atlas_height();
     let tex_h_m1 = tex_h - 1;
     let tile_s = TILE_OUT * scale as usize;
@@ -1457,18 +1538,65 @@ fn draw_tiled(
     let num_tiles = tiles_x * tiles_y;
     let ctx = BinCtx {
         vertices: &mesh.vertices,
-        half: samples.map(|n| n * 0.5),
+        half,
         samples,
         tex_w: WIDTH as f32,
         tex_h: tex_h as f32,
         tile_s,
         tiles_x,
+        transform: view.map(|p| ScreenTransform::from_projection(p, half)),
     };
 
     let solid_end = (mesh.solid_indices as usize).min(mesh.indices.len());
     let opaque_end = (mesh.opaque_indices as usize).min(mesh.indices.len());
-    let total_tris = mesh.indices.len() / 3;
-    let est_prims = (mesh.indices.len() / 6).max(1);
+
+    // Build `(index_slice, layer, backface_cull)` list; for Orbit meshes with
+    // direction buckets, only visible face directions enter setup at all.
+    let mut batches: Vec<(&[u32], u8, bool)> = Vec::with_capacity(15);
+    if let Some(proj) = view {
+        if mesh.has_orbit_buckets {
+            let vis = proj.visible_buckets();
+            for (b, range) in mesh.solid_buckets.iter().enumerate() {
+                if vis[b] && !range.is_empty() {
+                    let s = &mesh.indices[range.start as usize..range.end as usize];
+                    batches.push((s, LAYER_SOLID, b == crate::mesh::BUCKET_OTHER));
+                }
+            }
+            for (b, range) in mesh.cutout_buckets.iter().enumerate() {
+                if vis[b] && !range.is_empty() {
+                    let s = &mesh.indices[range.start as usize..range.end as usize];
+                    batches.push((s, LAYER_CUTOUT, b == crate::mesh::BUCKET_OTHER));
+                }
+            }
+        } else {
+            if solid_end > 0 {
+                batches.push((&mesh.indices[..solid_end], LAYER_SOLID, true));
+            }
+            if opaque_end > solid_end {
+                batches.push((&mesh.indices[solid_end..opaque_end], LAYER_CUTOUT, true));
+            }
+        }
+        if !proj.glass_indices.is_empty() {
+            batches.push((&proj.glass_indices, LAYER_BLEND, true));
+        }
+    } else {
+        if solid_end > 0 {
+            batches.push((&mesh.indices[..solid_end], LAYER_SOLID, false));
+        }
+        if opaque_end > solid_end {
+            batches.push((&mesh.indices[solid_end..opaque_end], LAYER_CUTOUT, false));
+        }
+        if mesh.indices.len() > opaque_end {
+            batches.push((&mesh.indices[opaque_end..], LAYER_BLEND, false));
+        }
+    }
+
+    let total_indices: usize = batches.iter().map(|(s, _, _)| s.len()).sum();
+    if total_indices == 0 {
+        return Ok(out);
+    }
+    let total_tris = total_indices / 3;
+    let est_prims = (total_indices / 6).max(1);
 
     let pool: Option<&WorkerPool> = pool_cell.and_then(|cell| {
         if let Some(existing) = cell.get() {
@@ -1487,21 +1615,11 @@ fn draw_tiled(
         total_binned: 0,
     };
 
-    let ranges = [
-        (0..solid_end, LAYER_SOLID),
-        (solid_end..opaque_end, LAYER_CUTOUT),
-        (opaque_end..mesh.indices.len(), LAYER_BLEND),
-    ];
-
     if let Some(p) = pool.filter(|p| p.max_threads() > 1 && total_tris >= 4096) {
         let workers = p.max_threads().min(8);
-        for (range, layer) in ranges {
-            if range.is_empty() {
-                continue;
-            }
-            let slice = &mesh.indices[range];
+        for (slice, layer, backface_cull) in batches {
             if slice.len() < 6 * 512 {
-                setup_index_range(&ctx, slice, layer, &mut setup, cancel)?;
+                setup_index_range(&ctx, slice, layer, backface_cull, &mut setup, cancel)?;
                 continue;
             }
             let num_quads = slice.len() / 6;
@@ -1527,8 +1645,8 @@ fn draw_tiled(
                     tile_counts: vec![0u32; num_tiles],
                     total_binned: 0,
                 };
-                let result =
-                    setup_index_range(&ctx, sub, layer, &mut local, cancel).map(|()| local);
+                let result = setup_index_range(&ctx, sub, layer, backface_cull, &mut local, cancel)
+                    .map(|()| local);
                 *slots[wid].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             });
             check(cancel)?;
@@ -1557,10 +1675,8 @@ fn draw_tiled(
             }
         }
     } else {
-        for (range, layer) in ranges {
-            if !range.is_empty() {
-                setup_index_range(&ctx, &mesh.indices[range], layer, &mut setup, cancel)?;
-            }
+        for (slice, layer, backface_cull) in batches {
+            setup_index_range(&ctx, slice, layer, backface_cull, &mut setup, cancel)?;
         }
     }
 
@@ -1721,10 +1837,24 @@ pub(crate) fn draw(
     size: u32,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
-    draw_tiled(mesh, assets, None, [size; 2], 1, false, cancel)
+    draw_tiled(mesh, None, assets, None, [size; 2], 1, false, cancel)
 }
 
-/// Draw and resolve (`scale = 1` or `2`) directly into straight-alpha `size x size` RGBA.
+/// Draw and resolve (`scale = 1` or `2`) directly into straight-alpha `size x size` RGBA,
+/// optionally projecting world-space vertices with `view` inside the parallel setup workers.
+pub(crate) fn draw_resolved_view(
+    mesh: &Mesh,
+    view: Option<&Projection>,
+    assets: &Assets,
+    pool: &OnceLock<WorkerPool>,
+    size: [u32; 2],
+    scale: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    draw_tiled(mesh, view, assets, Some(pool), size, scale, true, cancel)
+}
+
+#[cfg(test)]
 pub(crate) fn draw_resolved(
     mesh: &Mesh,
     assets: &Assets,
@@ -1733,5 +1863,5 @@ pub(crate) fn draw_resolved(
     scale: u32,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
-    draw_tiled(mesh, assets, Some(pool), size, scale, true, cancel)
+    draw_resolved_view(mesh, None, assets, pool, size, scale, cancel)
 }

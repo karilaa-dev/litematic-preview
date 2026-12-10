@@ -130,15 +130,22 @@ impl Renderer {
             "render dimensions must be 1..=2048"
         );
         check(cancel)?;
-        let scale = if quality == Quality::Detailed && size[0].max(size[1]) <= 1024 {
-            2
-        } else {
-            1
-        };
         let hardware = self
             .gpu
             .as_ref()
             .filter(|_| !self.gpu_failed.load(Ordering::Relaxed));
+        let max_tex_dim = hardware.map_or(4096, |g| g.max_tex_dim);
+        // Keep 2x2 SSAA active for tall/high-DPI preview panes (e.g. 700x1400)
+        // as long as total pixel area and render-target dimensions fit.
+        let area = u64::from(size[0]) * u64::from(size[1]);
+        let scale = if quality == Quality::Detailed
+            && area <= 1_500_000
+            && size[0].max(size[1]).saturating_mul(2) <= max_tex_dim
+        {
+            2
+        } else {
+            1
+        };
         let pixels = hardware.and_then(|gpu| {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 gpu.draw_resolved(mesh, view, size, scale)
@@ -154,14 +161,15 @@ impl Renderer {
             Some(pixels) => pixels,
             None => {
                 check(cancel)?;
-                let projected;
-                let mesh = if let Some(view) = view {
-                    projected = view.software_mesh(mesh, cancel)?;
-                    &projected
-                } else {
-                    mesh
-                };
-                raster::draw_resolved(mesh, &self.assets, &self.pool, size, scale, cancel)?
+                raster::draw_resolved_view(
+                    mesh,
+                    view,
+                    &self.assets,
+                    &self.pool,
+                    size,
+                    scale,
+                    cancel,
+                )?
             }
         };
         check(cancel)?;

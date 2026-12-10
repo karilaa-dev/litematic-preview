@@ -340,6 +340,7 @@ pub(crate) struct Assets {
     pub raw_models: RawModels,
     store: PackStore,
     atlas: Atlas,
+    tile_averages: Mutex<HashMap<u16, ([u8; 4], u16)>>,
     pub revision: Cow<'static, str>,
     pub alpha: Cow<'static, [u8]>,
 }
@@ -369,6 +370,7 @@ impl Assets {
             raw_models: Mutex::new(HashMap::new()),
             store: PackStore::Dynamic(Index::default()),
             atlas: Atlas::Flat(Cow::Borrowed(&WHITE_ROW)),
+            tile_averages: Mutex::new(HashMap::new()),
             revision: Cow::Borrowed("builtin-1"),
             alpha: Cow::Borrowed(&SOLID_ALPHA),
         }
@@ -418,6 +420,62 @@ impl Assets {
 
     pub fn with_pixels<R>(&self, all: bool, f: impl FnOnce(&[u8]) -> R) -> R {
         self.atlas.with_pixels(all, f)
+    }
+
+    /// Return the alpha-weighted average RGBA color and count of opaque texels
+    /// (out of 256) for `tile`, used to produce clean flat-shaded thumbnails.
+    pub fn tile_average(&self, tile: u16) -> ([u8; 4], u16) {
+        if tile == 0 {
+            return ([255, 255, 255, 255], (TILE * TILE) as u16);
+        }
+        if let Some(&cached) = self
+            .tile_averages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&tile)
+        {
+            return cached;
+        }
+        self.ensure_tile(tile);
+        let t = usize::from(tile);
+        let tr = t / PER_ROW;
+        let tc = t % PER_ROW;
+        let computed = self.with_pixels(false, |pixels| {
+            let max_rows = pixels.len() / (WIDTH * TILE * 4);
+            if tr >= max_rows {
+                return ([255, 255, 255, 255], (TILE * TILE) as u16);
+            }
+            let (mut sr, mut sg, mut sb, mut sa) = (0u64, 0u64, 0u64, 0u64);
+            let mut opaque = 0u16;
+            for y in 0..TILE {
+                let start = ((tr * TILE + y) * WIDTH + tc * TILE) * 4;
+                for px in pixels[start..start + TILE * 4].as_chunks::<4>().0 {
+                    let a = u64::from(px[3]);
+                    if a > 0 {
+                        sr += u64::from(px[0]) * a;
+                        sg += u64::from(px[1]) * a;
+                        sb += u64::from(px[2]) * a;
+                        sa += a;
+                        if a >= 128 {
+                            opaque += 1;
+                        }
+                    }
+                }
+            }
+            if sa == 0 {
+                return ([0, 0, 0, 0], 0);
+            }
+            let r = ((sr + sa / 2) / sa).min(255) as u8;
+            let g = ((sg + sa / 2) / sa).min(255) as u8;
+            let b = ((sb + sa / 2) / sa).min(255) as u8;
+            let a = (((sa + 128) / (TILE * TILE) as u64).clamp(1, 255)) as u8;
+            ([r, g, b, a], opaque)
+        });
+        self.tile_averages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tile, computed);
+        computed
     }
 
     pub fn state_json(&self, name: &str) -> Option<&str> {
@@ -557,6 +615,7 @@ impl Assets {
                 tiles,
             },
             atlas,
+            tile_averages: Mutex::new(HashMap::new()),
             revision,
             alpha: Cow::Owned(alpha),
         })
@@ -615,6 +674,7 @@ impl Assets {
             raw_models: Mutex::new(HashMap::new()),
             store: PackStore::Dynamic(index),
             atlas: Atlas::Flat(Cow::Owned(pixels.to_vec())),
+            tile_averages: Mutex::new(HashMap::new()),
             revision,
             alpha: Cow::Owned(alpha),
         })

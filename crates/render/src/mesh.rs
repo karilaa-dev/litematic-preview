@@ -29,6 +29,11 @@ pub struct Mesh {
     pub(crate) solid_indices: u32,
     /// Indices `solid_indices..opaque_indices` are cutout; `opaque_indices..` are blended.
     pub(crate) opaque_indices: u32,
+    /// For `MeshMode::Orbit`, solid and cutout index subranges partitioned by face
+    /// normal bucket: 0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z, 6:Other.
+    pub(crate) solid_buckets: [std::ops::Range<u32>; 7],
+    pub(crate) cutout_buckets: [std::ops::Range<u32>; 7],
+    pub(crate) has_orbit_buckets: bool,
 }
 
 impl Mesh {
@@ -54,9 +59,25 @@ pub(crate) const UP: DVec3 = DVec3::new(
     -0.3017902594825021,
 );
 const LIGHT_DIR: Vec3 = Vec3::new(0.20, 0.93, 0.30);
-const MAX_QUADS: usize = 160_000;
+const MAX_QUADS_FAST: usize = 100_000;
+const MAX_QUADS_DETAILED: usize = 180_000;
+/// Live orbit preview emits all 6 face directions and axis-culls ~50% per frame,
+/// so 360k stored quads yields <= ~180k active quads at twice the surface detail.
+const MAX_QUADS_ORBIT: usize = 360_000;
 const MAX_DENSE_GRID: usize = 4_000_000;
 const MAX_OCCLUSION_PLANE: usize = 262_144;
+
+pub(crate) const BUCKET_PX: usize = 0;
+pub(crate) const BUCKET_NX: usize = 1;
+pub(crate) const BUCKET_PY: usize = 2;
+pub(crate) const BUCKET_NY: usize = 3;
+pub(crate) const BUCKET_PZ: usize = 4;
+pub(crate) const BUCKET_NZ: usize = 5;
+pub(crate) const BUCKET_OTHER: usize = 6;
+
+pub(crate) fn empty_buckets() -> [std::ops::Range<u32>; 7] {
+    std::array::from_fn(|_| 0..0)
+}
 
 /// Fast non-cryptographic hasher for internal sparse voxel maps.
 #[derive(Default)]
@@ -107,6 +128,7 @@ struct PreparedFace {
     cull_dir: u8,
     cull_vec: [i32; 3],
     layer: u8,
+    bucket: u8,
 }
 
 impl PreparedFace {
@@ -124,35 +146,106 @@ struct PreparedModel {
     opaque_cube: bool,
     within_unit_cube: bool,
     all_cull_pos: bool,
+    all_cull_axis: bool,
+}
+
+fn normal_bucket(n: Vec3) -> u8 {
+    let n = n.normalize_or_zero();
+    if n.x > 0.999 {
+        BUCKET_PX as u8
+    } else if n.x < -0.999 {
+        BUCKET_NX as u8
+    } else if n.y > 0.999 {
+        BUCKET_PY as u8
+    } else if n.y < -0.999 {
+        BUCKET_NY as u8
+    } else if n.z > 0.999 {
+        BUCKET_PZ as u8
+    } else if n.z < -0.999 {
+        BUCKET_NZ as u8
+    } else {
+        BUCKET_OTHER as u8
+    }
 }
 
 fn prepare_model(model: &Model, assets: &Assets, mode: MeshMode) -> PreparedModel {
     let mut faces = Vec::with_capacity(model.faces.len().min(6));
     let mut all_cull_pos = true;
+    let mut all_cull_axis = true;
+    let flat_thumbnail = mode == MeshMode::Isometric(Quality::Fast);
+    let flat_uv = [assets.uv(0, [8.0, 8.0]); 4];
     for face in &model.faces {
         if mode != MeshMode::Orbit && face.normal.dot(EYE) <= 0.0001 {
             continue;
         }
-        assets.ensure_tile(face.tile);
+        let alpha = assets.alpha_of(face.tile);
+        let (use_flat, base_color, layer) = if flat_thumbnail {
+            let (avg, opaque) = assets.tile_average(face.tile);
+            let flatten = match alpha {
+                Alpha::Solid | Alpha::Blend => true,
+                // Keep cutout silhouettes for sparse sprites (flowers, glass frames,
+                // iron bars, grass-block side overlays), but flatten dense cutout blocks
+                // like leaves so small thumbnails stay clean instead of grainy.
+                Alpha::Cutout => opaque >= 140,
+            };
+            if flatten {
+                let mut color = face.color;
+                if face.tile != 0 {
+                    for c in 0..3 {
+                        color[c] = ((u32::from(color[c]) * u32::from(avg[c]) + 127) / 255) as u8;
+                    }
+                    if alpha == Alpha::Blend {
+                        color[3] = ((u32::from(color[3]) * u32::from(avg[3]) + 127) / 255) as u8;
+                    }
+                }
+                let layer = if face.force_translucent || color[3] < 255 || alpha == Alpha::Blend {
+                    LAYER_BLEND
+                } else {
+                    LAYER_SOLID
+                };
+                (true, color, layer)
+            } else {
+                let layer = if face.force_translucent || face.color[3] < 255 {
+                    LAYER_BLEND
+                } else {
+                    LAYER_CUTOUT
+                };
+                (false, face.color, layer)
+            }
+        } else {
+            let layer = if face.force_translucent || face.color[3] < 255 || alpha == Alpha::Blend {
+                LAYER_BLEND
+            } else if alpha == Alpha::Cutout {
+                LAYER_CUTOUT
+            } else {
+                LAYER_SOLID
+            };
+            (false, face.color, layer)
+        };
+        if !use_flat {
+            assets.ensure_tile(face.tile);
+        }
         let light = 0.58 + 0.42 * face.normal.dot(LIGHT_DIR).max(0.);
         let shadow_light = light * 0.88;
-        let mut lit_color = face.color;
-        let mut shadow_color = face.color;
+        let mut lit_color = base_color;
+        let mut shadow_color = base_color;
         for c in 0..3 {
-            lit_color[c] = (f32::from(face.color[c]) * light).round() as u8;
-            shadow_color[c] = (f32::from(face.color[c]) * shadow_light).round() as u8;
+            lit_color[c] = (f32::from(base_color[c]) * light).round() as u8;
+            shadow_color[c] = (f32::from(base_color[c]) * shadow_light).round() as u8;
         }
         let mut dx_screen = [0.0; 4];
         let mut dy_screen = [0.0; 4];
         let mut dz_eye = [0.0; 4];
-        let mut uv = [[0.0; 2]; 4];
+        let mut uv = if use_flat { flat_uv } else { [[0.0; 2]; 4] };
         let mut low_y_mask = 0u8;
         for idx in 0..4 {
             let pd = face.points[idx].as_dvec3();
             dx_screen[idx] = pd.dot(RIGHT);
             dy_screen[idx] = pd.dot(UP);
             dz_eye[idx] = pd.dot(EYE_D);
-            uv[idx] = assets.uv(face.tile, face.uv[idx]);
+            if !use_flat {
+                uv[idx] = assets.uv(face.tile, face.uv[idx]);
+            }
             if face.points[idx].y < 0.51 {
                 low_y_mask |= 1 << idx;
             }
@@ -170,14 +263,9 @@ fn prepare_model(model: &Model, assets: &Assets, mode: MeshMode) -> PreparedMode
         if !matches!(cull_dir, CULL_PX | CULL_PY | CULL_PZ) {
             all_cull_pos = false;
         }
-        let alpha = assets.alpha_of(face.tile);
-        let layer = if face.force_translucent || face.color[3] < 255 || alpha == Alpha::Blend {
-            LAYER_BLEND
-        } else if alpha == Alpha::Cutout {
-            LAYER_CUTOUT
-        } else {
-            LAYER_SOLID
-        };
+        if cull_dir == CULL_NONE {
+            all_cull_axis = false;
+        }
         faces.push(PreparedFace {
             points: face.points,
             dx_screen,
@@ -190,6 +278,7 @@ fn prepare_model(model: &Model, assets: &Assets, mode: MeshMode) -> PreparedMode
             cull_dir,
             cull_vec,
             layer,
+            bucket: normal_bucket(face.normal),
         });
     }
     PreparedModel {
@@ -197,7 +286,35 @@ fn prepare_model(model: &Model, assets: &Assets, mode: MeshMode) -> PreparedMode
         opaque_cube: model.opaque_cube,
         within_unit_cube: model.within_unit_cube,
         all_cull_pos,
+        all_cull_axis,
     }
+}
+
+fn self_cull_group(spec: &litematic_core::BlockState, m: &Model, id: u32) -> u32 {
+    if m.opaque_cube || !m.full_cube {
+        return 0;
+    }
+    let name = spec.name.rsplit(':').next().unwrap_or(&spec.name);
+    if name == "water" {
+        return 1;
+    }
+    if name == "glass"
+        || name == "tinted_glass"
+        || name.ends_with("_stained_glass")
+        || name == "ice"
+        || name == "slime_block"
+        || name == "honey_block"
+        || name == "nether_portal"
+    {
+        return id + 2;
+    }
+    0
+}
+
+struct ResolvedPalette {
+    models: Vec<Option<PreparedModel>>,
+    opaque: Vec<bool>,
+    cull_group: Vec<u32>,
 }
 
 fn resolve_palette(
@@ -206,10 +323,11 @@ fn resolve_palette(
     used_order: &[u32],
     mode: MeshMode,
     cancel: &AtomicBool,
-) -> Result<(Vec<Option<PreparedModel>>, Vec<bool>)> {
+) -> Result<ResolvedPalette> {
     let n = scene.palette.len();
     let mut models: Vec<Option<PreparedModel>> = (0..n).map(|_| None).collect();
     let mut opaque = vec![false; n];
+    let mut cull_group = vec![0u32; n];
     let mut model_quads = 0usize;
     for &id in used_order {
         let idx = id as usize;
@@ -228,9 +346,14 @@ fn resolve_palette(
         };
         model_quads += m.faces.len();
         opaque[idx] = m.opaque_cube;
+        cull_group[idx] = self_cull_group(spec, &m, id);
         models[idx] = Some(prepare_model(&m, assets, mode));
     }
-    Ok((models, opaque))
+    Ok(ResolvedPalette {
+        models,
+        opaque,
+        cull_group,
+    })
 }
 
 #[inline(always)]
@@ -245,8 +368,8 @@ fn record_state(state: u32, seen: &mut [bool], used_order: &mut Vec<u32>) {
 #[inline]
 fn overlaps(a: &Region, b: &Region) -> bool {
     (0..3).all(|i| {
-        (a.min[i] as i64) < i64::from(b.min[i]) + i64::from(b.size[i])
-            && (b.min[i] as i64) < i64::from(a.min[i]) + i64::from(a.size[i])
+        (a.min[i] as i64) < i64::from(b.min[i]) + i64::from(b.raw_size[i])
+            && (b.min[i] as i64) < i64::from(a.min[i]) + i64::from(a.raw_size[i])
     })
 }
 
@@ -272,18 +395,18 @@ pub(crate) fn build_mesh(
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
     check(cancel)?;
-    let budget = if mode == MeshMode::Isometric(Quality::Fast) {
-        45_000
-    } else {
-        150_000
+    let max_quads = match mode {
+        MeshMode::Isometric(Quality::Fast) => MAX_QUADS_FAST,
+        MeshMode::Isometric(Quality::Detailed) => MAX_QUADS_DETAILED,
+        MeshMode::Orbit => MAX_QUADS_ORBIT,
     };
     if scene.regions.is_empty() {
         return Ok(empty_mesh());
     }
     if scene.regions.len() == 1 {
-        return build_single_region(scene, &scene.regions[0], assets, mode, budget, cancel);
+        return build_single_region(scene, &scene.regions[0], assets, mode, max_quads, cancel);
     }
-    build_multi_region(scene, assets, mode, budget, cancel)
+    build_multi_region(scene, assets, mode, max_quads, cancel)
 }
 
 fn empty_mesh() -> Mesh {
@@ -292,6 +415,9 @@ fn empty_mesh() -> Mesh {
         indices: Vec::new(),
         solid_indices: 0,
         opaque_indices: 0,
+        solid_buckets: empty_buckets(),
+        cutout_buckets: empty_buckets(),
+        has_orbit_buckets: false,
     }
 }
 
@@ -383,79 +509,96 @@ fn build_single_region(
     r: &Region,
     assets: &Assets,
     mode: MeshMode,
-    budget: usize,
+    max_quads: usize,
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
     let scan = scan_single_region(r, scene.palette.len(), cancel)?;
     if scan.occupied == 0 {
         return Ok(empty_mesh());
     }
-    let min = I64Vec3::new(
-        i64::from(r.min[0]) + scan.lo[0] as i64,
-        i64::from(r.min[1]) + scan.lo[1] as i64,
-        i64::from(r.min[2]) + scan.lo[2] as i64,
+    let base_scale = i64::from(r.scale.max(1));
+    let r_min = I64Vec3::new(
+        i64::from(r.min[0]),
+        i64::from(r.min[1]),
+        i64::from(r.min[2]),
     );
-    let max = I64Vec3::new(
-        i64::from(r.min[0]) + scan.hi[0] as i64 + 1,
-        i64::from(r.min[1]) + scan.hi[1] as i64 + 1,
-        i64::from(r.min[2]) + scan.hi[2] as i64 + 1,
-    );
+    let r_max = r_min
+        + I64Vec3::new(
+            i64::from(r.raw_size[0]),
+            i64::from(r.raw_size[1]),
+            i64::from(r.raw_size[2]),
+        );
+    let min =
+        r_min + I64Vec3::new(scan.lo[0] as i64, scan.lo[1] as i64, scan.lo[2] as i64) * base_scale;
+    let max = (r_min
+        + I64Vec3::new(
+            scan.hi[0] as i64 + 1,
+            scan.hi[1] as i64 + 1,
+            scan.hi[2] as i64 + 1,
+        ) * base_scale)
+        .min(r_max);
 
-    if scan.occupied <= budget {
-        let (palette, opaque) = resolve_palette(scene, assets, &scan.used_order, mode, cancel)?;
-        let sx = r.size[0] as usize;
-        let plane = sx * r.size[2] as usize;
-        let dims = [
-            scan.hi[0] - scan.lo[0] + 1,
-            scan.hi[1] - scan.lo[1] + 1,
-            scan.hi[2] - scan.lo[2] + 1,
-        ];
-        if let Some(mesh) = mesh_dense_grid(
-            &DenseGridView {
-                grid: DenseGrid::from_blocks(&r.blocks),
-                full_sx: sx,
-                full_plane: plane,
-                offset: scan.lo,
-                dims,
-                cell_min: min,
-                min,
-                max,
-                stride: 1,
-            },
-            &palette,
-            &opaque,
-            mode,
-            cancel,
-        )? {
-            return Ok(mesh);
-        }
+    let resolved = resolve_palette(scene, assets, &scan.used_order, mode, cancel)?;
+    let sx = r.size[0] as usize;
+    let plane = sx * r.size[2] as usize;
+    let direct_dims = [
+        scan.hi[0] - scan.lo[0] + 1,
+        scan.hi[1] - scan.lo[1] + 1,
+        scan.hi[2] - scan.lo[2] + 1,
+    ];
+    // Try meshing directly at the region's native resolution first: buried interior
+    // blocks cull out in O(1), so solid builds fit at full detail without downsampling.
+    if let Some(mesh) = mesh_dense_grid(
+        &DenseGridView {
+            grid: DenseGrid::from_blocks(&r.blocks),
+            full_sx: sx,
+            full_plane: plane,
+            offset: scan.lo,
+            dims: direct_dims,
+            origin: min,
+            min,
+            max,
+            stride: base_scale,
+        },
+        &resolved,
+        mode,
+        max_quads,
+        cancel,
+    )? {
+        return Ok(mesh);
     }
 
-    // Skip strides that cannot fit `scan.occupied` cells (each stride^3 cell holds <= stride^3 voxels).
-    let mut stride = 2i64;
-    while scan.occupied > budget.saturating_mul((stride * stride * stride) as usize) {
-        stride *= 2;
-    }
+    let mut extra_stride = 2i64;
+    let (ds_min, ds_max, r_origin) = if base_scale == 1 {
+        (min, max, r_min)
+    } else {
+        (
+            I64Vec3::new(scan.lo[0] as i64, scan.lo[1] as i64, scan.lo[2] as i64),
+            I64Vec3::new(
+                scan.hi[0] as i64 + 1,
+                scan.hi[1] as i64 + 1,
+                scan.hi[2] as i64 + 1,
+            ),
+            I64Vec3::ZERO,
+        )
+    };
     loop {
         check(cancel)?;
-        let cell_min = min.div_euclid(I64Vec3::splat(stride));
-        let cell_max = (max - I64Vec3::ONE).div_euclid(I64Vec3::splat(stride));
+        let cell_min = ds_min.div_euclid(I64Vec3::splat(extra_stride));
+        let cell_max = (ds_max - I64Vec3::ONE).div_euclid(I64Vec3::splat(extra_stride));
         let dims = [
             (cell_max.x - cell_min.x + 1) as usize,
             (cell_max.y - cell_min.y + 1) as usize,
             (cell_max.z - cell_min.z + 1) as usize,
         ];
-
-        if let Some((grid, used_order)) = downsample_single_region(
-            r,
-            cell_min,
-            dims,
-            stride,
-            budget,
-            scene.palette.len(),
-            cancel,
-        )? {
-            let (palette, opaque) = resolve_palette(scene, assets, &used_order, mode, cancel)?;
+        if dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) <= MAX_DENSE_GRID {
+            let total_stride = base_scale * extra_stride;
+            let view_origin = if base_scale == 1 {
+                cell_min * extra_stride
+            } else {
+                r_min + cell_min * total_stride
+            };
+            let grid = downsample_single_region(r, r_origin, cell_min, dims, extra_stride, cancel)?;
             if let Some(mesh) = mesh_dense_grid(
                 &DenseGridView {
                     grid: DenseGrid::from_blocks(&grid),
@@ -463,20 +606,20 @@ fn build_single_region(
                     full_plane: dims[0] * dims[2],
                     offset: [0, 0, 0],
                     dims,
-                    cell_min,
+                    origin: view_origin,
                     min,
                     max,
-                    stride,
+                    stride: total_stride,
                 },
-                &palette,
-                &opaque,
+                &resolved,
                 mode,
+                max_quads,
                 cancel,
             )? {
                 return Ok(mesh);
             }
         }
-        stride *= 2;
+        extra_stride *= 2;
     }
 }
 
@@ -573,22 +716,44 @@ fn best_subbox_u16(
     best
 }
 
+#[inline(always)]
+fn best_2x2x2_u16(data: &[u16], base: usize, sx: usize, plane: usize) -> u16 {
+    let s = data[base + plane + sx + 1];
+    if s != 0 {
+        return s;
+    }
+    let any = data[base]
+        | data[base + 1]
+        | data[base + sx]
+        | data[base + sx + 1]
+        | data[base + plane]
+        | data[base + plane + 1]
+        | data[base + plane + sx];
+    if any == 0 {
+        return 0;
+    }
+    for off in [sx + 1, plane + 1, plane + sx, 1, sx, plane, 0] {
+        let s = data[base + off];
+        if s != 0 {
+            return s;
+        }
+    }
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
 fn downsample_single_region(
     r: &Region,
+    r_origin: I64Vec3,
     cell_min: I64Vec3,
     dims: [usize; 3],
     stride: i64,
-    budget: usize,
-    palette_len: usize,
     cancel: &AtomicBool,
-) -> Result<Option<(Blocks, Vec<u32>)>> {
+) -> Result<Blocks> {
     let [gx, gy, gz] = dims;
     let [sx, sy, sz] = r.size.map(|n| n as usize);
     let plane = sx * sz;
-    let rmin = r.min.map(i64::from);
-    let mut occupied = 0usize;
-    let mut seen = vec![false; palette_len];
-    let mut used_order = Vec::new();
+    let rmin = [r_origin.x, r_origin.y, r_origin.z];
 
     match &r.blocks {
         Blocks::U8(data) => {
@@ -619,17 +784,12 @@ fn downsample_single_region(
                             best_subbox_u8(data, sx, plane, (lx0, lx1), (ly0, ly1), (lz0, lz1))
                         };
                         if winner != 0 {
-                            occupied += 1;
-                            if occupied > budget {
-                                return Ok(None);
-                            }
                             grid[gz_off + cx] = winner;
-                            record_state(u32::from(winner), &mut seen, &mut used_order);
                         }
                     }
                 }
             }
-            Ok(Some((Blocks::U8(grid), used_order)))
+            Ok(Blocks::U8(grid))
         }
         Blocks::U16(data) => {
             let mut grid = vec![0u16; gx * gy * gz];
@@ -640,30 +800,31 @@ fn downsample_single_region(
                 let wy0 = (cell_min.y + cy as i64) * stride - rmin[1];
                 let ly0 = wy0.max(0) as usize;
                 let ly1 = (wy0 + stride).min(sy as i64) as usize;
+                let full_y = stride == 2 && wy0 >= 0 && wy0 + 2 <= sy as i64;
                 let gy_off = cy * gz * gx;
                 for cz in 0..gz {
                     let wz0 = (cell_min.z + cz as i64) * stride - rmin[2];
                     let lz0 = wz0.max(0) as usize;
                     let lz1 = (wz0 + stride).min(sz as i64) as usize;
+                    let full_yz = full_y && wz0 >= 0 && wz0 + 2 <= sz as i64;
                     let gz_off = gy_off + cz * gx;
                     for cx in 0..gx {
                         let wx0 = (cell_min.x + cx as i64) * stride - rmin[0];
-                        let lx0 = wx0.max(0) as usize;
-                        let lx1 = (wx0 + stride).min(sx as i64) as usize;
-                        let winner =
-                            best_subbox_u16(data, sx, plane, (lx0, lx1), (ly0, ly1), (lz0, lz1));
+                        let winner = if full_yz && wx0 >= 0 && wx0 + 2 <= sx as i64 {
+                            let base = (wy0 as usize) * plane + (wz0 as usize) * sx + wx0 as usize;
+                            best_2x2x2_u16(data, base, sx, plane)
+                        } else {
+                            let lx0 = wx0.max(0) as usize;
+                            let lx1 = (wx0 + stride).min(sx as i64) as usize;
+                            best_subbox_u16(data, sx, plane, (lx0, lx1), (ly0, ly1), (lz0, lz1))
+                        };
                         if winner != 0 {
-                            occupied += 1;
-                            if occupied > budget {
-                                return Ok(None);
-                            }
                             grid[gz_off + cx] = winner;
-                            record_state(u32::from(winner), &mut seen, &mut used_order);
                         }
                     }
                 }
             }
-            Ok(Some((Blocks::U16(grid), used_order)))
+            Ok(Blocks::U16(grid))
         }
     }
 }
@@ -697,7 +858,7 @@ struct DenseGridView<'a> {
     full_plane: usize,
     offset: [usize; 3],
     dims: [usize; 3],
-    cell_min: I64Vec3,
+    origin: I64Vec3,
     min: I64Vec3,
     max: I64Vec3,
     stride: i64,
@@ -707,20 +868,28 @@ struct MeshBuilder {
     vertices: Vec<Vertex>,
     solid_indices: Vec<u32>,
     cutout_bases: Vec<u32>,
+    solid_bucket_bases: [Vec<u32>; 7],
+    cutout_bucket_bases: [Vec<u32>; 7],
     glass: Vec<(f32, u32)>,
     screen_min: Vec2,
     screen_max: Vec2,
+    max_quads: usize,
+    orbit: bool,
 }
 
 impl MeshBuilder {
-    fn with_capacity(est_quads: usize) -> Self {
+    fn with_capacity(est_quads: usize, max_quads: usize, orbit: bool) -> Self {
         Self {
             vertices: Vec::with_capacity(est_quads * 4),
-            solid_indices: Vec::with_capacity(est_quads * 6),
+            solid_indices: Vec::with_capacity(if orbit { 0 } else { est_quads * 6 }),
             cutout_bases: Vec::new(),
+            solid_bucket_bases: std::array::from_fn(|_| Vec::new()),
+            cutout_bucket_bases: std::array::from_fn(|_| Vec::new()),
             glass: Vec::new(),
             screen_min: Vec2::splat(f32::INFINITY),
             screen_max: Vec2::splat(f32::NEG_INFINITY),
+            max_quads,
+            orbit,
         }
     }
 
@@ -733,7 +902,7 @@ impl MeshBuilder {
         inv_depth_span: f64,
         has_above: bool,
     ) -> bool {
-        if self.vertices.len() / 4 >= MAX_QUADS {
+        if self.vertices.len() / 4 >= self.max_quads {
             return false;
         }
         let [base_sx, base_sy, base_eye] = base_proj;
@@ -755,7 +924,7 @@ impl MeshBuilder {
                 color,
             });
         }
-        self.push_layer(face.layer, base, depth);
+        self.push_layer(face.layer, face.bucket, base, depth);
         true
     }
 
@@ -768,7 +937,7 @@ impl MeshBuilder {
         inv_depth_span: f64,
         has_above: bool,
     ) -> bool {
-        if self.vertices.len() / 4 >= MAX_QUADS {
+        if self.vertices.len() / 4 >= self.max_quads {
             return false;
         }
         let base = self.vertices.len() as u32;
@@ -789,10 +958,11 @@ impl MeshBuilder {
                 color,
             });
         }
-        self.push_layer(face.layer, base, depth);
+        self.push_layer(face.layer, face.bucket, base, depth);
         true
     }
 
+    #[inline(always)]
     fn push_world_face(
         &mut self,
         face: &PreparedFace,
@@ -800,7 +970,7 @@ impl MeshBuilder {
         scale: DVec3,
         has_above: bool,
     ) -> bool {
-        if self.vertices.len() / 4 >= MAX_QUADS {
+        if self.vertices.len() / 4 >= self.max_quads {
             return false;
         }
         let base = self.vertices.len() as u32;
@@ -813,16 +983,24 @@ impl MeshBuilder {
                 color: face.vertex_color(k, has_above),
             });
         }
-        self.push_layer(face.layer, base, 0.);
+        self.push_layer(face.layer, face.bucket, base, 0.);
         true
     }
 
     #[inline(always)]
-    fn push_layer(&mut self, layer: u8, base: u32, depth: f32) {
-        match layer {
-            LAYER_SOLID => quad(&mut self.solid_indices, base),
-            LAYER_CUTOUT => self.cutout_bases.push(base),
-            _ => self.glass.push((depth, base)),
+    fn push_layer(&mut self, layer: u8, bucket: u8, base: u32, depth: f32) {
+        if self.orbit {
+            match layer {
+                LAYER_SOLID => self.solid_bucket_bases[bucket as usize].push(base),
+                LAYER_CUTOUT => self.cutout_bucket_bases[bucket as usize].push(base),
+                _ => self.glass.push((depth, base)),
+            }
+        } else {
+            match layer {
+                LAYER_SOLID => quad(&mut self.solid_indices, base),
+                LAYER_CUTOUT => self.cutout_bases.push(base),
+                _ => self.glass.push((depth, base)),
+            }
         }
     }
 
@@ -839,15 +1017,44 @@ impl MeshBuilder {
                 }
             }
         }
-        let solid_indices = self.solid_indices.len() as u32;
-        if !self.cutout_bases.is_empty() {
-            self.solid_indices
-                .reserve(self.cutout_bases.len() * 6 + self.glass.len() * 6);
-            for b in self.cutout_bases {
-                quad(&mut self.solid_indices, b);
+        let mut solid_buckets = empty_buckets();
+        let mut cutout_buckets = empty_buckets();
+        let (solid_indices, opaque_indices) = if self.orbit {
+            let total_quads: usize = self
+                .solid_bucket_bases
+                .iter()
+                .chain(self.cutout_bucket_bases.iter())
+                .map(Vec::len)
+                .sum::<usize>()
+                + self.glass.len();
+            self.solid_indices.reserve(total_quads * 6);
+            for (b, bases) in self.solid_bucket_bases.into_iter().enumerate() {
+                let start = self.solid_indices.len() as u32;
+                for base in bases {
+                    quad(&mut self.solid_indices, base);
+                }
+                solid_buckets[b] = start..self.solid_indices.len() as u32;
             }
-        }
-        let opaque_indices = self.solid_indices.len() as u32;
+            let solid_end = self.solid_indices.len() as u32;
+            for (b, bases) in self.cutout_bucket_bases.into_iter().enumerate() {
+                let start = self.solid_indices.len() as u32;
+                for base in bases {
+                    quad(&mut self.solid_indices, base);
+                }
+                cutout_buckets[b] = start..self.solid_indices.len() as u32;
+            }
+            (solid_end, self.solid_indices.len() as u32)
+        } else {
+            let solid_end = self.solid_indices.len() as u32;
+            if !self.cutout_bases.is_empty() {
+                self.solid_indices
+                    .reserve(self.cutout_bases.len() * 6 + self.glass.len() * 6);
+                for b in self.cutout_bases {
+                    quad(&mut self.solid_indices, b);
+                }
+            }
+            (solid_end, self.solid_indices.len() as u32)
+        };
         if !self.glass.is_empty() {
             self.solid_indices.reserve(self.glass.len() * 6);
             if mode != MeshMode::Orbit {
@@ -866,17 +1073,23 @@ impl MeshBuilder {
             indices: self.solid_indices,
             solid_indices,
             opaque_indices,
+            solid_buckets,
+            cutout_buckets,
+            has_orbit_buckets: self.orbit,
         })
     }
 }
 
 fn mesh_dense_grid(
     view: &DenseGridView<'_>,
-    palette: &[Option<PreparedModel>],
-    opaque_cube: &[bool],
+    resolved: &ResolvedPalette,
     mode: MeshMode,
+    max_quads: usize,
     cancel: &AtomicBool,
 ) -> Result<Option<Mesh>> {
+    let palette = &resolved.models;
+    let opaque_cube = &resolved.opaque;
+    let cull_group = &resolved.cull_group;
     let [x0, y0, z0] = view.offset;
     let [gx, gy, gz] = view.dims;
     let span = (view.max - view.min).as_dvec3();
@@ -884,21 +1097,22 @@ fn mesh_dense_grid(
     let inv_depth_span = (span.dot(EYE_D) + 4.).recip();
     let stride_f = view.stride as f64;
     let detailed = mode != MeshMode::Isometric(Quality::Fast);
+    let orbit = mode == MeshMode::Orbit;
 
     // A cell is hidden when the cells at (+1, 0, +1) and (+1, +1, +1) are each
     // opaque or hidden: with EYE = (a, b, a) and b <= a, every sight line from
     // the cell crosses one of them. Two rolling layers carry this front to back,
     // through air too, so a floor below a distant roof stays hidden.
     let plane = gx * gz;
-    let occlusion =
-        mode != MeshMode::Orbit && gy >= 2 && gx >= 2 && gz >= 2 && plane <= MAX_OCCLUSION_PLANE;
+    let occlusion = !orbit && gy >= 2 && gx >= 2 && gz >= 2 && plane <= MAX_OCCLUSION_PLANE;
     let (mut blocked, mut blocked_above, mut hidden) = if occlusion {
         (vec![false; plane], vec![false; plane], vec![false; gx])
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
 
-    let mut out = MeshBuilder::with_capacity((gx * gy + gy * gz + gx * gz).min(32_768));
+    let mut out =
+        MeshBuilder::with_capacity((gx * gy + gy * gz + gx * gz).min(32_768), max_quads, orbit);
 
     // Sweep front-to-back relative to EYE (all components positive) for occlusion & Early-Z.
     for ly in (0..gy).rev() {
@@ -906,7 +1120,7 @@ fn mesh_dense_grid(
         if occlusion {
             std::mem::swap(&mut blocked, &mut blocked_above);
         }
-        let wy_lo = (view.cell_min.y + ly as i64) * view.stride;
+        let wy_lo = view.origin.y + ly as i64 * view.stride;
         let orig_y = wy_lo.max(view.min.y);
         let scale_y = (wy_lo + view.stride).min(view.max.y) - orig_y;
         let full_y = scale_y == view.stride;
@@ -916,7 +1130,7 @@ fn mesh_dense_grid(
         let has_yn = ly > 0;
 
         for lz in (0..gz).rev() {
-            let wz_lo = (view.cell_min.z + lz as i64) * view.stride;
+            let wz_lo = view.origin.z + lz as i64 * view.stride;
             let orig_z = wz_lo.max(view.min.z);
             let scale_z = (wz_lo + view.stride).min(view.max.z) - orig_z;
             let full_yz = full_y && scale_z == view.stride;
@@ -961,67 +1175,95 @@ fn mesh_dense_grid(
                 if occlusion && pm.within_unit_cube && hidden[lx] {
                     continue;
                 }
-                let wx_lo = (view.cell_min.x + lx as i64) * view.stride;
-                let orig_x = wx_lo.max(view.min.x);
-                let scale_x = (wx_lo + view.stride).min(view.max.x) - orig_x;
-                let full_cell = full_yz && scale_x == view.stride;
+                let my_group = cull_group[state];
+                let culls =
+                    |nb: usize| opaque_cube[nb] || (my_group != 0 && cull_group[nb] == my_group);
 
-                if occlusion && pm.opaque_cube && full_cell {
-                    blocked[occ_row + lx] = true;
-                }
+                let occ_xp = lx + 1 < gx && culls(view.grid.get(idx + 1));
+                let occ_yp = has_yp && culls(view.grid.get(idx + view.full_plane));
+                let occ_zp = has_zp && culls(view.grid.get(idx + view.full_sx));
 
-                let occ_xp = lx + 1 < gx && opaque_cube[view.grid.get(idx + 1)];
-                let occ_yp = has_yp && opaque_cube[view.grid.get(idx + view.full_plane)];
-                let occ_zp = has_zp && opaque_cube[view.grid.get(idx + view.full_sx)];
-                if pm.all_cull_pos && occ_xp && occ_yp && occ_zp {
-                    continue;
-                }
-
-                let has_above = detailed && has_yp && view.grid.get(idx + view.full_plane) != 0;
-                let bx = orig_x as f64 - center.x;
-                let base_sx = bx * RIGHT.x + bz * RIGHT.z;
-                let base_sy = bx * UP.x + by * UP.y + bz * UP.z;
-                let base_eye = bx * EYE_D.x + by * EYE_D.y + bz * EYE_D.z;
-
-                for face in &pm.faces {
-                    let culled = match face.cull_dir {
-                        CULL_PX => occ_xp,
-                        CULL_PY => occ_yp,
-                        CULL_PZ => occ_zp,
-                        CULL_NX => lx > 0 && opaque_cube[view.grid.get(idx - 1)],
-                        CULL_NY => has_yn && opaque_cube[view.grid.get(idx - view.full_plane)],
-                        CULL_NZ => has_zn && opaque_cube[view.grid.get(idx - view.full_sx)],
-                        _ => false,
-                    };
-                    if culled {
+                if orbit {
+                    let occ_xn = lx > 0 && culls(view.grid.get(idx - 1));
+                    let occ_yn = has_yn && culls(view.grid.get(idx - view.full_plane));
+                    let occ_zn = has_zn && culls(view.grid.get(idx - view.full_sx));
+                    if pm.all_cull_axis && occ_xp && occ_yp && occ_zp && occ_xn && occ_yn && occ_zn
+                    {
                         continue;
                     }
-                    let ok = if mode == MeshMode::Orbit {
-                        out.push_world_face(
-                            face,
-                            DVec3::new(bx, by, bz),
-                            I64Vec3::new(scale_x, scale_y, scale_z).as_dvec3(),
-                            has_above,
-                        )
-                    } else if full_cell {
-                        out.push_face_full(
-                            face,
-                            [base_sx, base_sy, base_eye],
-                            stride_f,
-                            inv_depth_span,
-                            has_above,
-                        )
-                    } else {
-                        out.push_face_scaled(
-                            face,
-                            DVec3::new(bx, by, bz),
-                            DVec3::new(scale_x as f64, scale_y as f64, scale_z as f64),
-                            inv_depth_span,
-                            has_above,
-                        )
-                    };
-                    if !ok {
-                        return Ok(None);
+                    let wx_lo = view.origin.x + lx as i64 * view.stride;
+                    let orig_x = wx_lo.max(view.min.x);
+                    let scale_x = (wx_lo + view.stride).min(view.max.x) - orig_x;
+                    let has_above = detailed && has_yp && view.grid.get(idx + view.full_plane) != 0;
+                    let bx = orig_x as f64 - center.x;
+                    let origin = DVec3::new(bx, by, bz);
+                    let scale = DVec3::new(scale_x as f64, scale_y as f64, scale_z as f64);
+                    for face in &pm.faces {
+                        let culled = match face.cull_dir {
+                            CULL_PX => occ_xp,
+                            CULL_PY => occ_yp,
+                            CULL_PZ => occ_zp,
+                            CULL_NX => occ_xn,
+                            CULL_NY => occ_yn,
+                            CULL_NZ => occ_zn,
+                            _ => false,
+                        };
+                        if culled {
+                            continue;
+                        }
+                        if !out.push_world_face(face, origin, scale, has_above) {
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    let wx_lo = view.origin.x + lx as i64 * view.stride;
+                    let orig_x = wx_lo.max(view.min.x);
+                    let scale_x = (wx_lo + view.stride).min(view.max.x) - orig_x;
+                    let full_cell = full_yz && scale_x == view.stride;
+                    if occlusion && pm.opaque_cube && full_cell {
+                        blocked[occ_row + lx] = true;
+                    }
+                    if pm.all_cull_pos && occ_xp && occ_yp && occ_zp {
+                        continue;
+                    }
+                    let has_above = detailed && has_yp && view.grid.get(idx + view.full_plane) != 0;
+                    let bx = orig_x as f64 - center.x;
+                    let base_sx = bx * RIGHT.x + bz * RIGHT.z;
+                    let base_sy = bx * UP.x + by * UP.y + bz * UP.z;
+                    let base_eye = bx * EYE_D.x + by * EYE_D.y + bz * EYE_D.z;
+                    for face in &pm.faces {
+                        let culled = match face.cull_dir {
+                            CULL_PX => occ_xp,
+                            CULL_PY => occ_yp,
+                            CULL_PZ => occ_zp,
+                            CULL_NX => lx > 0 && culls(view.grid.get(idx - 1)),
+                            CULL_NY => has_yn && culls(view.grid.get(idx - view.full_plane)),
+                            CULL_NZ => has_zn && culls(view.grid.get(idx - view.full_sx)),
+                            _ => false,
+                        };
+                        if culled {
+                            continue;
+                        }
+                        let ok = if full_cell {
+                            out.push_face_full(
+                                face,
+                                [base_sx, base_sy, base_eye],
+                                stride_f,
+                                inv_depth_span,
+                                has_above,
+                            )
+                        } else {
+                            out.push_face_scaled(
+                                face,
+                                DVec3::new(bx, by, bz),
+                                DVec3::new(scale_x as f64, scale_y as f64, scale_z as f64),
+                                inv_depth_span,
+                                has_above,
+                            )
+                        };
+                        if !ok {
+                            return Ok(None);
+                        }
                     }
                 }
             }
@@ -1035,7 +1277,7 @@ fn build_multi_region(
     scene: &Scene,
     assets: &Assets,
     mode: MeshMode,
-    budget: usize,
+    max_quads: usize,
     cancel: &AtomicBool,
 ) -> Result<Mesh> {
     let mut overlap_budget = 64_000_000usize;
@@ -1053,13 +1295,14 @@ fn build_multi_region(
         if later.iter().any(|b| {
             (0..3).all(|k| {
                 b.min[k] <= r.min[k]
-                    && i64::from(b.min[k]) + i64::from(b.size[k])
-                        >= i64::from(r.min[k]) + i64::from(r.size[k])
+                    && i64::from(b.min[k]) + i64::from(b.raw_size[k])
+                        >= i64::from(r.min[k]) + i64::from(r.raw_size[k])
             })
         }) {
             continue;
         }
         let [sx, sy, sz] = r.size.map(|n| n as usize);
+        let r_scale = i64::from(r.scale.max(1));
         let mut covered = if later.is_empty() {
             Vec::new()
         } else {
@@ -1067,12 +1310,20 @@ fn build_multi_region(
         };
         for other in later {
             let lo: [usize; 3] = std::array::from_fn(|k| {
-                (i64::from(other.min[k]) - i64::from(r.min[k])).max(0) as usize
+                ((i64::from(other.min[k]) - i64::from(r.min[k])).max(0) as usize)
+                    .div_ceil(r_scale as usize)
+                    .min(r.size[k] as usize)
             });
             let hi: [usize; 3] = std::array::from_fn(|k| {
-                (i64::from(other.min[k]) + i64::from(other.size[k]) - i64::from(r.min[k]))
-                    .min(i64::from(r.size[k])) as usize
+                ((i64::from(other.min[k]) + i64::from(other.raw_size[k]) - i64::from(r.min[k]))
+                    .min(i64::from(r.raw_size[k]))
+                    .max(0) as usize
+                    / r_scale as usize)
+                    .min(r.size[k] as usize)
             });
+            if lo[0] >= hi[0] || lo[1] >= hi[1] || lo[2] >= hi[2] {
+                continue;
+            }
             let count = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
             overlap_budget = overlap_budget
                 .checked_sub(count)
@@ -1087,6 +1338,11 @@ fn build_multi_region(
                 }
             }
         }
+        let r_max = I64Vec3::new(
+            i64::from(r.min[0]) + i64::from(r.raw_size[0]),
+            i64::from(r.min[1]) + i64::from(r.raw_size[1]),
+            i64::from(r.min[2]) + i64::from(r.raw_size[2]),
+        );
         for y in 0..sy {
             if y & 15 == 0 {
                 check(cancel)?;
@@ -1100,12 +1356,12 @@ fn build_multi_region(
                         continue;
                     }
                     let p = I64Vec3::new(
-                        i64::from(r.min[0]) + x as i64,
-                        i64::from(r.min[1]) + y as i64,
-                        i64::from(r.min[2]) + z as i64,
+                        i64::from(r.min[0]) + x as i64 * r_scale,
+                        i64::from(r.min[1]) + y as i64 * r_scale,
+                        i64::from(r.min[2]) + z as i64 * r_scale,
                     );
                     min = min.min(p);
-                    max = max.max(p + I64Vec3::ONE);
+                    max = max.max((p + I64Vec3::splat(r_scale)).min(r_max));
                     total_occupied += 1;
                 }
             }
@@ -1117,7 +1373,14 @@ fn build_multi_region(
         return Ok(empty_mesh());
     }
 
-    let mut stride = if total_occupied <= budget { 1i64 } else { 2i64 };
+    let base_stride = scene
+        .regions
+        .iter()
+        .map(|r| i64::from(r.scale.max(1)))
+        .max()
+        .unwrap_or(1);
+    let sparse_budget = max_quads.saturating_mul(2);
+    let mut stride = base_stride;
     loop {
         check(cancel)?;
         let cell_min = min.div_euclid(I64Vec3::splat(stride));
@@ -1134,7 +1397,7 @@ fn build_multi_region(
                 &active_regions,
                 assets,
                 mode,
-                budget,
+                max_quads,
                 stride,
                 cell_min,
                 dims,
@@ -1149,7 +1412,8 @@ fn build_multi_region(
             &active_regions,
             assets,
             mode,
-            budget,
+            max_quads,
+            sparse_budget,
             stride,
             min,
             max,
@@ -1167,7 +1431,7 @@ fn build_multi_dense(
     active_regions: &[(usize, Vec<bool>)],
     assets: &Assets,
     mode: MeshMode,
-    budget: usize,
+    max_quads: usize,
     stride: i64,
     cell_min: I64Vec3,
     dims: [usize; 3],
@@ -1183,20 +1447,20 @@ fn build_multi_dense(
     } else {
         Vec::new()
     };
-    let mut occupied = 0usize;
 
     for (ri, covered) in active_regions {
         let r = &scene.regions[*ri];
         let [sx, sy, sz] = r.size.map(|n| n as usize);
+        let r_scale = i64::from(r.scale.max(1));
         for y in 0..sy {
             if y & 15 == 0 {
                 check(cancel)?;
             }
-            let wy = i64::from(r.min[1]) + y as i64;
+            let wy = i64::from(r.min[1]) + y as i64 * r_scale;
             let cy = (wy.div_euclid(stride) - cell_min.y) as usize;
             let yb = y * sz * sx;
             for z in 0..sz {
-                let wz = i64::from(r.min[2]) + z as i64;
+                let wz = i64::from(r.min[2]) + z as i64 * r_scale;
                 let cz = (wz.div_euclid(stride) - cell_min.z) as usize;
                 let zb = yb + z * sx;
                 for x in 0..sx {
@@ -1205,27 +1469,14 @@ fn build_multi_dense(
                     if state == 0 || covered.get(n) == Some(&true) {
                         continue;
                     }
-                    let wx = i64::from(r.min[0]) + x as i64;
+                    let wx = i64::from(r.min[0]) + x as i64 * r_scale;
                     let cx = (wx.div_euclid(stride) - cell_min.x) as usize;
                     let gidx = cy * plane + cz * gx + cx;
                     if stride == 1 {
-                        if grid[gidx] == 0 {
-                            occupied += 1;
-                            if occupied > budget {
-                                return Ok(None);
-                            }
-                        }
                         grid[gidx] = state as u16;
                     } else {
                         let dist = wx + wy + wz;
-                        if grid[gidx] == 0 {
-                            occupied += 1;
-                            if occupied > budget {
-                                return Ok(None);
-                            }
-                            grid[gidx] = state as u16;
-                            best_dist[gidx] = dist;
-                        } else if dist > best_dist[gidx] {
+                        if grid[gidx] == 0 || dist > best_dist[gidx] {
                             grid[gidx] = state as u16;
                             best_dist[gidx] = dist;
                         }
@@ -1242,7 +1493,7 @@ fn build_multi_dense(
             record_state(u32::from(s), &mut seen, &mut used_order);
         }
     }
-    let (palette, opaque) = resolve_palette(scene, assets, &used_order, mode, cancel)?;
+    let resolved = resolve_palette(scene, assets, &used_order, mode, cancel)?;
     mesh_dense_grid(
         &DenseGridView {
             grid: DenseGrid::U16(&grid),
@@ -1250,14 +1501,14 @@ fn build_multi_dense(
             full_plane: plane,
             offset: [0, 0, 0],
             dims,
-            cell_min,
+            origin: cell_min * stride,
             min,
             max,
             stride,
         },
-        &palette,
-        &opaque,
+        &resolved,
         mode,
+        max_quads,
         cancel,
     )
 }
@@ -1268,6 +1519,7 @@ fn build_multi_sparse(
     active_regions: &[(usize, Vec<bool>)],
     assets: &Assets,
     mode: MeshMode,
+    max_quads: usize,
     budget: usize,
     stride: i64,
     min: I64Vec3,
@@ -1278,14 +1530,15 @@ fn build_multi_sparse(
     for (ri, covered) in active_regions {
         let r = &scene.regions[*ri];
         let [sx, sy, sz] = r.size.map(|n| n as usize);
+        let r_scale = i64::from(r.scale.max(1));
         for y in 0..sy {
             if y & 15 == 0 {
                 check(cancel)?;
             }
-            let wy = i64::from(r.min[1]) + y as i64;
+            let wy = i64::from(r.min[1]) + y as i64 * r_scale;
             let yb = y * sz * sx;
             for z in 0..sz {
-                let wz = i64::from(r.min[2]) + z as i64;
+                let wz = i64::from(r.min[2]) + z as i64 * r_scale;
                 let zb = yb + z * sx;
                 for x in 0..sx {
                     let n = zb + x;
@@ -1293,7 +1546,7 @@ fn build_multi_sparse(
                     if state == 0 || covered.get(n) == Some(&true) {
                         continue;
                     }
-                    let p = I64Vec3::new(i64::from(r.min[0]) + x as i64, wy, wz);
+                    let p = I64Vec3::new(i64::from(r.min[0]) + x as i64 * r_scale, wy, wz);
                     let cell = p.div_euclid(I64Vec3::splat(stride));
                     let distance = p.element_sum();
                     let sample = cells.entry(cell).or_insert((state, distance));
@@ -1319,13 +1572,17 @@ fn build_multi_sparse(
     for &(_, s) in &keys {
         record_state(s, &mut seen, &mut used_order);
     }
-    let (palette, opaque_cube) = resolve_palette(scene, assets, &used_order, mode, cancel)?;
+    let resolved = resolve_palette(scene, assets, &used_order, mode, cancel)?;
+    let palette = &resolved.models;
+    let opaque_cube = &resolved.opaque;
+    let cull_group = &resolved.cull_group;
 
     let span = (max - min).as_dvec3();
     let center = min.as_dvec3() + span * 0.5;
     let inv_depth_span = (span.dot(EYE_D) + 4.).recip();
     let detailed = mode != MeshMode::Isometric(Quality::Fast);
-    let mut out = MeshBuilder::with_capacity(keys.len().min(32_768));
+    let mut out =
+        MeshBuilder::with_capacity(keys.len().min(32_768), max_quads, mode == MeshMode::Orbit);
 
     for (i, (cell, state)) in keys.into_iter().rev().enumerate() {
         if i % 128 == 0 {
@@ -1338,12 +1595,15 @@ fn build_multi_sparse(
         let scale = ((cell * stride + I64Vec3::splat(stride)).min(max) - origin).as_dvec3();
         let base_local = origin.as_dvec3() - center;
         let has_above = detailed && cells.contains_key(&(cell + I64Vec3::Y));
+        let my_group = cull_group[state as usize];
 
         for face in &pm.faces {
             if face.cull_dir != CULL_NONE {
                 let neighbour = cell + I64Vec3::from_array(face.cull_vec.map(i64::from));
                 if let Some(&(id, _)) = cells.get(&neighbour) {
-                    if opaque_cube[id as usize] {
+                    if opaque_cube[id as usize]
+                        || (my_group != 0 && cull_group[id as usize] == my_group)
+                    {
                         continue;
                     }
                 }

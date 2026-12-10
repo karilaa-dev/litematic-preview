@@ -206,3 +206,30 @@ fn reads_v1_without_optional_fields_and_normalizes_air_variants() {
         }
     );
 }
+
+#[test]
+fn large_sponge_downsamples_on_the_fly() {
+    // 256 x 256 x 260 = 17,039,360 cells (> MAX_CELLS) -> downsampled at scale = 2.
+    let (w, h, l) = (256usize, 256usize, 260usize);
+    let volume = w * h * l;
+    let mut data = vec![0i8; volume];
+    data[0] = 1;
+    data[volume - 1] = 1;
+    let doc = nbt!({
+        "Version": 2,
+        "DataVersion": 3955,
+        "Width": w as i16, "Height": h as i16, "Length": l as i16,
+        "Palette": {
+            "minecraft:air": 0,
+            "minecraft:stone": 1,
+        },
+        "BlockData": ByteArray::new(data),
+    });
+    let scene = parse(&emit(&doc, "Schematic"), &RUN).unwrap();
+    let reg = &scene.regions[0];
+    assert_eq!(reg.scale, 2);
+    assert_eq!(reg.raw_size, [256, 256, 260]);
+    assert_eq!(reg.size, [128, 128, 130]);
+    assert_eq!(scene.stats().blocks, 2);
+    assert_eq!(scene.stats().size, [256, 256, 260]);
+}
