@@ -52,6 +52,8 @@ struct PoolShared {
 pub(crate) struct WorkerPool {
     shared: Arc<PoolShared>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    /// Serializes `run` so concurrent renders never share one job slot.
+    run_lock: Mutex<()>,
 }
 
 impl WorkerPool {
@@ -73,7 +75,10 @@ impl WorkerPool {
             wake_main: Condvar::new(),
         });
         let mut handles = Vec::with_capacity(bg);
-        for worker_id in 1..=bg {
+        for _ in 0..bg {
+            // IDs stay contiguous after a failed spawn so every ID up to
+            // `active_workers` belongs to a live thread.
+            let worker_id = handles.len() + 1;
             let s = shared.clone();
             if let Ok(h) = std::thread::Builder::new()
                 .name(format!("litematic-raster-{worker_id}"))
@@ -82,7 +87,11 @@ impl WorkerPool {
                 handles.push(h);
             }
         }
-        Self { shared, handles }
+        Self {
+            shared,
+            handles,
+            run_lock: Mutex::new(()),
+        }
     }
 
     pub fn max_threads(&self) -> usize {
@@ -99,6 +108,7 @@ impl WorkerPool {
             (*(ptr as *const F))(id);
         }
         let bg = n - 1;
+        let _running = self.run_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             st.job = Some(Job {

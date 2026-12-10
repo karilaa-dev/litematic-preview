@@ -75,7 +75,7 @@ fn integrity() -> Option<Integrity> {
     }
 }
 
-fn image_dir(folder: &GUID) -> Option<PathBuf> {
+fn known_folder(folder: &GUID) -> Option<PathBuf> {
     // SAFETY: on success Shell allocates a terminated UTF-16 path with the
     // COM task allocator. Copy it before releasing it.
     let dir = unsafe {
@@ -84,7 +84,20 @@ fn image_dir(folder: &GUID) -> Option<PathBuf> {
         CoTaskMemFree(Some(value.as_ptr().cast()));
         PathBuf::from(path)
     };
-    Some(dir.join("LitematicPreview").join("images-v1"))
+    (!dir.as_os_str().is_empty()).then_some(dir)
+}
+
+/// The signed-in user's `%LOCALAPPDATA%`, even when the variable is missing.
+pub(super) fn local_app_data() -> Option<PathBuf> {
+    known_folder(&FOLDERID_LocalAppData)
+}
+
+fn image_dir(folder: &GUID) -> Option<PathBuf> {
+    Some(
+        known_folder(folder)?
+            .join("LitematicPreview")
+            .join("images-v1"),
+    )
 }
 
 pub(super) fn directories() -> (Option<PathBuf>, Option<PathBuf>) {

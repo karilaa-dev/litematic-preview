@@ -23,13 +23,22 @@ pub const MAX_SIDE: u32 = 2048;
 pub const MAX_INPUT: usize = litematic_core::MAX_COMPRESSED_BYTES;
 const RENDER_VERSION: &str = concat!("isometric-8/", env!("CARGO_PKG_VERSION"));
 
+/// Where `prepare-assets` writes the override pack by default.
 pub fn asset_path() -> PathBuf {
-    let base = env::var_os("LOCALAPPDATA")
-        .or_else(|| env::var_os("XDG_DATA_HOME"))
+    user_asset_path()
+        .unwrap_or_else(|| env::temp_dir().join("LitematicPreview").join("assets.pack"))
+}
+
+/// The override pack in the user's own data directory, if there is one.
+fn user_asset_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base =
+        windows_cache::local_app_data().or_else(|| env::var_os("LOCALAPPDATA").map(PathBuf::from));
+    #[cfg(not(windows))]
+    let base = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-        .unwrap_or_else(env::temp_dir);
-    base.join("LitematicPreview").join("assets.pack")
+        .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")));
+    Some(base?.join("LitematicPreview").join("assets.pack"))
 }
 
 #[cfg(not(windows))]
@@ -180,7 +189,7 @@ fn image_key(source: &[u8; 32], revision: &str, quality: Quality, size: u32) -> 
 }
 
 struct Work {
-    renderer: Option<(String, Arc<Renderer>)>,
+    renderer: Option<Arc<Renderer>>,
     scenes: Cache<[u8; 32], Scene>,
     meshes: Cache<([u8; 32], String, Quality), Mesh>,
 }
@@ -194,18 +203,35 @@ impl Default for Work {
     }
 }
 impl Work {
+    /// A renderer for `revision`, or the built-in assets when the override at
+    /// `path` does not load. The cached renderer is identified by the assets it
+    /// actually holds, so a repaired override with the same header is retried.
     fn renderer(&mut self, path: Option<&Path>, revision: &str) -> Result<Arc<Renderer>> {
-        if self.renderer.as_ref().map(|x| x.0.as_str()) != Some(revision) {
-            let renderer = Renderer::with_assets(path).or_else(|err| {
-                if path.is_some() {
-                    Renderer::new()
-                } else {
-                    Err(err)
-                }
-            })?;
-            self.renderer = Some((revision.to_owned(), Arc::new(renderer)));
+        if let Some(current) = self
+            .renderer
+            .as_ref()
+            .filter(|r| r.asset_revision() == revision)
+        {
+            return Ok(current.clone());
         }
-        Ok(self.renderer.as_ref().unwrap().1.clone())
+        let renderer = match Renderer::with_assets(path) {
+            Ok(renderer) => renderer,
+            Err(_) if path.is_some() => {
+                let builtin = litematic_render::DEFAULT_ASSET_REVISION;
+                if let Some(current) = self
+                    .renderer
+                    .as_ref()
+                    .filter(|r| r.asset_revision() == builtin)
+                {
+                    return Ok(current.clone());
+                }
+                Renderer::new()?
+            }
+            Err(err) => return Err(err),
+        };
+        let renderer = Arc::new(renderer);
+        self.renderer = Some(renderer.clone());
+        Ok(renderer)
     }
 
     fn scene(&mut self, bytes: &[u8], source: [u8; 32], cancel: &AtomicBool) -> Result<Arc<Scene>> {
@@ -260,7 +286,8 @@ impl Default for Engine {
         let (primary, readonly) = (default_cache(), None);
         Self {
             readonly_disk: readonly,
-            ..Self::new(Some(asset_path()), primary)
+            // Never probe a shared temporary directory for assets to trust.
+            ..Self::new(user_asset_path(), primary)
         }
     }
 }
@@ -321,11 +348,12 @@ impl Engine {
         let (path, revision) = self.asset_config();
         let renderer = work.renderer(path, &revision)?;
         let mesh = renderer.orbit_mesh(&scene, cancel)?;
+        let stats = scene.stats_cancellable(cancel)?;
         Ok(PreviewScene {
             gate: self.gate.clone(),
             renderer,
             mesh,
-            stats: scene.stats(),
+            stats,
         })
     }
 
@@ -480,14 +508,19 @@ impl Engine {
         times.render = t.elapsed();
         times.adapter = renderer.adapter_name().to_owned();
         check(cancel)?;
-        if actual == revision {
-            self.images
-                .lock()
-                .unwrap()
-                .put(key, image.clone(), image.rgba.len());
-            if let Some(dir) = &self.disk {
-                let _ = disk::write(dir, &key_hex(&key), &image);
-            }
+        // File the image under the assets that drew it, never under an
+        // override pack that failed to load.
+        let key = if actual == revision {
+            key
+        } else {
+            image_key_bytes(&source, &actual, quality, size)
+        };
+        self.images
+            .lock()
+            .unwrap()
+            .put(key, image.clone(), image.rgba.len());
+        if let Some(dir) = &self.disk {
+            let _ = disk::write(dir, &key_hex(&key), &image);
         }
         times.total = start.elapsed();
         Ok((image, times))
@@ -563,6 +596,119 @@ mod tests {
             .unwrap();
         assert_eq!((hit.width, hit.height, t.hit), (96, 96, "disk image"));
         assert_eq!(hit.rgba, image.rgba);
+    }
+
+    /// A gzipped Litematica file holding one stone block.
+    fn one_stone() -> Vec<u8> {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        fn name(out: &mut Vec<u8>, tag: u8, s: &str) {
+            out.push(tag);
+            out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        fn int(out: &mut Vec<u8>, key: &str, v: i32) {
+            name(out, 3, key);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        let mut nbt = vec![10, 0, 0];
+        int(&mut nbt, "Version", 6);
+        int(&mut nbt, "MinecraftDataVersion", 3700);
+        name(&mut nbt, 10, "Regions");
+        name(&mut nbt, 10, "R");
+        for key in ["Position", "Size"] {
+            name(&mut nbt, 10, key);
+            for axis in ["x", "y", "z"] {
+                int(&mut nbt, axis, i32::from(key == "Size"));
+            }
+            nbt.push(0);
+        }
+        name(&mut nbt, 9, "BlockStatePalette");
+        nbt.push(10);
+        nbt.extend_from_slice(&2i32.to_be_bytes());
+        for block in ["minecraft:air", "minecraft:stone"] {
+            name(&mut nbt, 8, "Name");
+            nbt.extend_from_slice(&(block.len() as u16).to_be_bytes());
+            nbt.extend_from_slice(block.as_bytes());
+            nbt.push(0);
+        }
+        name(&mut nbt, 12, "BlockStates");
+        nbt.extend_from_slice(&1i32.to_be_bytes());
+        nbt.extend_from_slice(&1i64.to_be_bytes());
+        nbt.extend_from_slice(&[0, 0, 0]);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&nbt).unwrap();
+        gz.finish().unwrap()
+    }
+
+    /// Prepare a pack whose stone texture is solid red.
+    fn red_stone_pack(dir: &Path) -> Vec<u8> {
+        use std::io::Write;
+        let mut tile = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut tile, 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[255, 0, 0, 255].repeat(256))
+                .unwrap();
+        }
+        let source = dir.join("pack.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&source).unwrap());
+        zip.start_file(
+            "assets/minecraft/textures/block/stone.png",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(&tile).unwrap();
+        zip.finish().unwrap();
+        let pack = dir.join("built.pack");
+        litematic_render::prepare_assets(&source, &pack).unwrap();
+        std::fs::read(pack).unwrap()
+    }
+
+    #[test]
+    fn failed_override_is_retried_and_never_caches_under_its_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = red_stone_pack(dir.path());
+        let pack = dir.path().join("assets.pack");
+        let mut corrupt = good.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        std::fs::write(&pack, &corrupt).unwrap();
+        let header = litematic_render::asset_revision(&pack).unwrap();
+        let cache = dir.path().join("images");
+        let engine = Engine::new(Some(pack.clone()), Some(cache.clone()));
+        let bytes = one_stone();
+        let source = blake3::hash(&bytes);
+        let run = AtomicBool::new(false);
+        let builtin = litematic_render::DEFAULT_ASSET_REVISION;
+        let loaded = |engine: &Engine| {
+            let work = engine.lock_work();
+            work.renderer.as_ref().unwrap().asset_revision().to_owned()
+        };
+
+        let fallback = engine.render(&bytes, 32, Quality::Fast, &run).unwrap();
+        assert_eq!(loaded(&engine), builtin);
+        let failed_key = image_key_bytes(source.as_bytes(), &header, Quality::Fast, 32);
+        let builtin_key = image_key_bytes(source.as_bytes(), builtin, Quality::Fast, 32);
+        assert!(engine.images.lock().unwrap().get(&failed_key).is_none());
+        assert!(engine.images.lock().unwrap().get(&builtin_key).is_some());
+        assert!(disk::read(&cache, &key_hex(&failed_key), 32).is_none());
+
+        // Repairing the body keeps the same header revision.
+        std::fs::write(&pack, &good).unwrap();
+        assert_eq!(litematic_render::asset_revision(&pack).unwrap(), header);
+        let repaired = engine.render(&bytes, 32, Quality::Fast, &run).unwrap();
+        assert_eq!(loaded(&engine), header);
+        assert_ne!(repaired.rgba, fallback.rgba);
+        assert!(repaired
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 0 && p[0] > 100 && p[1] < 60 && p[2] < 60));
+        assert!(engine.images.lock().unwrap().get(&failed_key).is_some());
     }
 
     #[test]

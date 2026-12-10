@@ -182,20 +182,30 @@ impl Scene {
 
     /// Non-air block count (respecting region overrides) and enclosing X × Y × Z dimensions.
     pub fn stats(&self) -> SceneStats {
+        self.stats_cancellable(&AtomicBool::new(false))
+            .expect("stats without cancellation cannot fail")
+    }
+
+    /// [`Scene::stats`] that stops with an error once `cancel` is set.
+    pub fn stats_cancellable(&self, cancel: &AtomicBool) -> Result<SceneStats> {
         let Some((min, max)) = self.bounds() else {
-            return SceneStats::default();
+            return Ok(SceneStats::default());
         };
         let size = std::array::from_fn(|i| (i64::from(max[i]) - i64::from(min[i]) + 1) as u32);
+        let world_box = |r: &Region| -> [[i64; 2]; 3] {
+            std::array::from_fn(|k| {
+                let lo = i64::from(r.min[k]);
+                [lo, lo + i64::from(r.raw_size[k])]
+            })
+        };
         let mut blocks = 0u64;
         for (i, r) in self.regions.iter().enumerate() {
-            let later: Vec<&Region> = self.regions[i + 1..]
+            check_cancel(cancel)?;
+            let own = world_box(r);
+            let later: Vec<[[i64; 2]; 3]> = self.regions[i + 1..]
                 .iter()
-                .filter(|b| {
-                    (0..3).all(|k| {
-                        i64::from(r.min[k]) < i64::from(b.min[k]) + i64::from(b.raw_size[k])
-                            && i64::from(b.min[k]) < i64::from(r.min[k]) + i64::from(r.raw_size[k])
-                    })
-                })
+                .map(world_box)
+                .filter(|b| overlaps(&own, b))
                 .collect();
             if later.is_empty() {
                 if let Some(raw_count) = r.raw_blocks {
@@ -210,44 +220,58 @@ impl Scene {
             }
             let [sx, sy, sz] = r.size.map(|n| n as usize);
             let scale = i64::from(r.scale.max(1));
-            let mut total_grid = 0u64;
-            let mut uncovered_grid = 0u64;
+            // Occupied volume of non-air cells, and the part no later region replaces.
+            let mut total = 0u64;
+            let mut uncovered = 0u64;
+            let mut nearby = Vec::new();
             for y in 0..sy {
-                let wy = i64::from(r.min[1]) + y as i64 * scale;
+                check_cancel(cancel)?;
+                let wy = own[1][0] + y as i64 * scale;
                 let yb = y * sz * sx;
                 for z in 0..sz {
-                    let wz = i64::from(r.min[2]) + z as i64 * scale;
+                    let wz = own[2][0] + z as i64 * scale;
                     let zb = yb + z * sx;
                     for x in 0..sx {
                         if r.blocks.get(zb + x) == 0 {
                             continue;
                         }
-                        total_grid += 1;
-                        let wx = i64::from(r.min[0]) + x as i64 * scale;
-                        let covered = later.iter().any(|b| {
-                            wx >= i64::from(b.min[0])
-                                && wx < i64::from(b.min[0]) + i64::from(b.raw_size[0])
-                                && wy >= i64::from(b.min[1])
-                                && wy < i64::from(b.min[1]) + i64::from(b.raw_size[1])
-                                && wz >= i64::from(b.min[2])
-                                && wz < i64::from(b.min[2]) + i64::from(b.raw_size[2])
-                        });
-                        if !covered {
-                            uncovered_grid += 1;
+                        let wx = own[0][0] + x as i64 * scale;
+                        if scale == 1 {
+                            total += 1;
+                            let covered = later.iter().any(|b| {
+                                (b[0][0]..b[0][1]).contains(&wx)
+                                    && (b[1][0]..b[1][1]).contains(&wy)
+                                    && (b[2][0]..b[2][1]).contains(&wz)
+                            });
+                            uncovered += u64::from(!covered);
+                            continue;
                         }
+                        // A coarse cell stands for every voxel of its box,
+                        // clipped at the region's trailing edge.
+                        let cell = [wx, wy, wz].map(|lo| [lo, lo + scale]);
+                        let cell: [[i64; 2]; 3] =
+                            std::array::from_fn(|k| [cell[k][0], cell[k][1].min(own[k][1])]);
+                        total += volume(&cell);
+                        nearby.clear();
+                        nearby.extend(later.iter().filter(|b| overlaps(&cell, b)).map(|b| {
+                            std::array::from_fn(|k| {
+                                [b[k][0].max(cell[k][0]), b[k][1].min(cell[k][1])]
+                            })
+                        }));
+                        uncovered += uncovered_volume(&cell, &nearby, cancel)?;
                     }
                 }
             }
             if let Some(raw_count) = r.raw_blocks {
-                if total_grid > 0 {
-                    blocks += (u128::from(raw_count) * u128::from(uncovered_grid)
-                        / u128::from(total_grid)) as u64;
+                if total > 0 {
+                    blocks +=
+                        (u128::from(raw_count) * u128::from(uncovered) / u128::from(total)) as u64;
                 }
             } else {
-                blocks += uncovered_grid;
+                blocks += uncovered;
             }
         }
-        SceneStats { blocks, size }
+        Ok(SceneStats { blocks, size })
     }
 
     /// Approximate resident heap size for the scene-cache budget.
@@ -298,6 +322,52 @@ struct Document<'a> {
     minecraft_data_version: i32,
     #[serde(borrow)]
     regions: BTreeMap<String, RawRegion<'a>>,
+}
+
+type WorldBox = [[i64; 2]; 3];
+
+fn overlaps(a: &WorldBox, b: &WorldBox) -> bool {
+    (0..3).all(|k| a[k][0] < b[k][1] && b[k][0] < a[k][1])
+}
+
+fn volume(b: &WorldBox) -> u64 {
+    b.iter().map(|[lo, hi]| (hi - lo).max(0) as u64).product()
+}
+
+/// Volume of `cell` outside the union of `covers`, which lie inside `cell`.
+fn uncovered_volume(cell: &WorldBox, covers: &[WorldBox], cancel: &AtomicBool) -> Result<u64> {
+    if covers.is_empty() {
+        return Ok(volume(cell));
+    }
+    if covers.len() == 1 {
+        return Ok(volume(cell).saturating_sub(volume(&covers[0])));
+    }
+    if covers.iter().any(|c| c == cell) {
+        return Ok(0);
+    }
+    // Split the cell along every cover face and test each piece once.
+    let cuts: [Vec<i64>; 3] = std::array::from_fn(|k| {
+        let mut v: Vec<i64> = covers.iter().flat_map(|c| c[k]).chain(cell[k]).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    });
+    let mut free = 0u64;
+    for xs in cuts[0].windows(2) {
+        check_cancel(cancel)?;
+        for ys in cuts[1].windows(2) {
+            for zs in cuts[2].windows(2) {
+                let piece = [[xs[0], xs[1]], [ys[0], ys[1]], [zs[0], zs[1]]];
+                let covered = covers
+                    .iter()
+                    .any(|c| (0..3).all(|k| c[k][0] <= piece[k][0] && piece[k][1] <= c[k][1]));
+                if !covered {
+                    free += volume(&piece);
+                }
+            }
+        }
+    }
+    Ok(free)
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -510,7 +580,10 @@ fn decode_scene(
             normalize_block_name(&mut state.name);
             let id = if matches!(
                 state.name.as_str(),
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                "minecraft:air"
+                    | "minecraft:cave_air"
+                    | "minecraft:void_air"
+                    | "minecraft:structure_void"
             ) {
                 0
             } else if let Some(&id) = state_ids.get(&state) {

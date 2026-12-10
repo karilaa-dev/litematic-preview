@@ -88,7 +88,8 @@ impl MutexGuard {
         if handle.is_null() {
             return Err("Could not create registration mutex.".to_string());
         }
-        let wait = unsafe { WaitForSingleObject(handle, 0) };
+        // Give a concurrent ZIP script or MSI action a moment to finish.
+        let wait = unsafe { WaitForSingleObject(handle, 5000) };
         if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
             Ok(Self {
                 handle,
@@ -612,12 +613,15 @@ fn run_unregister(install: MSIHANDLE, action_name: &str, heading: &str, descript
         }
     };
 
+    // Missing, foreign, and unparseable journals succeed below; contention
+    // and registry failures fail the action so Windows Installer rolls back.
     let _mutex = match MutexGuard::acquire() {
         Ok(m) => m,
         Err(e) => {
-            log.push(format!("Warning: {e}"));
+            log.push(format!("Error: {e}"));
+            let _ = msi_action_data(install, &e);
             let _ = log.write_to(&setup_log_path());
-            return ERROR_SUCCESS;
+            return ERROR_INSTALL_FAILURE;
         }
     };
 
@@ -639,8 +643,10 @@ fn run_unregister(install: MSIHANDLE, action_name: &str, heading: &str, descript
             log.push("Cleanup completed.");
         }
         Err(e) => {
-            log.push(format!("Warning: {e}"));
+            log.push(format!("Error: {e}"));
             let _ = msi_action_data(install, &e);
+            let _ = log.write_to(&setup_log_path());
+            return ERROR_INSTALL_FAILURE;
         }
     }
 

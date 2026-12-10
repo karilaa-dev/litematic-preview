@@ -1042,7 +1042,10 @@ fn decode_litematic_stream(
             normalize_block_name(&mut state.name);
             let id = if matches!(
                 state.name.as_str(),
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                "minecraft:air"
+                    | "minecraft:cave_air"
+                    | "minecraft:void_air"
+                    | "minecraft:structure_void"
             ) {
                 0
             } else if let Some(&id) = state_ids.get(&state) {

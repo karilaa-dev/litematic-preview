@@ -233,3 +233,118 @@ fn large_sponge_downsamples_on_the_fly() {
     assert_eq!(scene.stats().blocks, 2);
     assert_eq!(scene.stats().size, [256, 256, 260]);
 }
+
+/// A 40 × 30 × 50 block grid using palette indices up to 300 (two-byte varints).
+fn varied_blocks() -> (Value, ByteArray) {
+    let mut palette = std::collections::HashMap::new();
+    palette.insert("minecraft:air".to_string(), Value::Int(0));
+    palette.insert(
+        "minecraft:oak_stairs[facing=east,half=bottom]".to_string(),
+        Value::Int(1),
+    );
+    for i in 2..=300 {
+        palette.insert(format!("mod:block_{i}"), Value::Int(i));
+    }
+    let data: Vec<u32> = (0..40 * 30 * 50u32)
+        .map(|i| match i % 7 {
+            0 | 3 => 0,
+            1 => 1,
+            _ => 2 + (i / 7) % 299,
+        })
+        .collect();
+    (Value::Compound(palette), varints(&data))
+}
+
+fn assert_same_scene(streamed: &litematic_core::Scene, buffered: &litematic_core::Scene) {
+    assert_eq!(streamed.version, buffered.version);
+    assert_eq!(streamed.data_version, buffered.data_version);
+    // Palette ids follow each reader's discovery order; compare block states.
+    let names = |scene: &litematic_core::Scene| {
+        let mut v: Vec<_> = scene.palette.iter().map(|s| s.name.clone()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(streamed), names(buffered));
+    assert_eq!(streamed.regions.len(), buffered.regions.len());
+    for (a, b) in streamed.regions.iter().zip(&buffered.regions) {
+        assert_eq!(
+            (a.min, a.size, a.raw_size, a.scale, a.raw_blocks),
+            (b.min, b.size, b.raw_size, b.scale, b.raw_blocks)
+        );
+        assert_eq!(a.blocks.len(), b.blocks.len());
+        let differs = (0..a.blocks.len()).find(|&i| {
+            streamed.palette[a.blocks.get(i) as usize] != buffered.palette[b.blocks.get(i) as usize]
+        });
+        assert_eq!(differs, None, "first differing cell");
+    }
+    assert_eq!(streamed.stats(), buffered.stats());
+    assert!(streamed.stats().blocks > 0);
+}
+
+/// Insert `pad` bytes (zeros) so the inflated document exceeds the 32 MiB
+/// in-memory limit and takes the streaming reader.
+fn padded(map: &mut std::collections::HashMap<String, Value>) {
+    map.insert(
+        "Padding".into(),
+        Value::ByteArray(ByteArray::new(vec![0; 33 << 20])),
+    );
+}
+
+#[test]
+fn streamed_v2_matches_buffered_parse() {
+    let (palette, data) = varied_blocks();
+    let doc = || {
+        nbt!({
+            "Version": 2,
+            "DataVersion": 3955,
+            "Width": 40i16, "Height": 30i16, "Length": 50i16,
+            "Offset": IntArray::new(vec![-7, 64, 12]),
+            "PaletteMax": 301,
+            "Palette": palette.clone(),
+            "BlockData": data.clone(),
+        })
+    };
+    let buffered = parse(&emit(&doc(), "Schematic"), &RUN).unwrap();
+    let mut big = doc();
+    let Value::Compound(map) = &mut big else {
+        unreachable!()
+    };
+    padded(map);
+    let bytes = emit(&big, "Schematic");
+    assert!(bytes.len() <= litematic_core::MAX_COMPRESSED_BYTES);
+    assert_same_scene(&parse(&bytes, &RUN).unwrap(), &buffered);
+    let Quick::Scene(quick) = parse_quick(&bytes, &RUN).unwrap() else {
+        panic!("a Sponge schematic has no saved preview");
+    };
+    assert_same_scene(&quick, &buffered);
+}
+
+#[test]
+fn streamed_v3_matches_buffered_parse() {
+    let (palette, data) = varied_blocks();
+    let doc = || {
+        nbt!({
+            "Schematic": {
+                "Version": 3,
+                "DataVersion": 4189,
+                "Width": 40i16, "Height": 30i16, "Length": 50i16,
+                "Offset": IntArray::new(vec![3, -60, 0]),
+                "Blocks": {
+                    "Palette": palette.clone(),
+                    "Data": data.clone(),
+                },
+            }
+        })
+    };
+    let buffered = parse(&emit(&doc(), ""), &RUN).unwrap();
+    let mut big = doc();
+    let Value::Compound(root) = &mut big else {
+        unreachable!()
+    };
+    let Some(Value::Compound(schematic)) = root.get_mut("Schematic") else {
+        unreachable!()
+    };
+    padded(schematic);
+    let bytes = emit(&big, "");
+    assert_same_scene(&parse(&bytes, &RUN).unwrap(), &buffered);
+}

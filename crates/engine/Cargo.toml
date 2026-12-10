@@ -10,7 +10,11 @@ litematic-core = { path = "../core" }
 litematic-render = { path = "../render", default-features = false }
 
 [dev-dependencies]
+flate2.workspace = true
+litematic-render = { path = "../render", features = ["prepare-assets"] }
+png.workspace = true
 tempfile.workspace = true
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

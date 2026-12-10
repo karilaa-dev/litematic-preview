@@ -5,8 +5,11 @@
 #   installer/build-msi.sh STAGE_DIR OUTPUT.msi [VERSION]
 #
 # Requires wixl from msitools (Arch: msitools, Debian/Ubuntu: wixl). VERSION
-# defaults to the workspace version; Windows Installer upgrades compare only
-# its first three fields.
+# defaults to the workspace version and may carry a SemVer prerelease or build
+# suffix (0.2.0-rc.1, 0.2.0+abc), which the numeric MSI version drops. Windows
+# Installer upgrades compare only its first three fields, and same-version
+# upgrades are allowed, so nightlies and an rc followed by its release replace
+# the installed product.
 set -euo pipefail
 
 if (($# < 2 || $# > 3)); then
@@ -25,7 +28,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 stage=$(cd "$1" && pwd)
 out=$2
 version=${3:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml" | head -1)}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "invalid version $version" >&2; exit 1; }
+msi_version=${version%%+*}
+msi_version=${msi_version%%-*}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ &&
+    $msi_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "invalid version $version" >&2; exit 1; }
 
 for f in litematic_shell.dll litematic-preview.exe README.md; do
     [[ -f $stage/$f ]] || { echo "missing $f in $stage" >&2; exit 1; }
@@ -148,13 +154,13 @@ emit_l10n_properties "$here/l10n/en.tsv" "$work/l10n-en.xml"
 cat >"$wxs" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="Litematic Preview" Language="1033" Version="$version"
+  <Product Id="*" Name="Litematic Preview" Language="1033" Version="$msi_version"
            Manufacturer="Litematic Preview" UpgradeCode="4721EB5E-DBF9-4C9C-B866-AB0053539461">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"
              Description="Explorer thumbnails and 3D previews for Minecraft schematics"
              Comments="Registers .litematic and .schem thumbnail and preview handlers for the current user."/>
     <Media Id="1" Cabinet="files.cab" EmbedCab="yes"/>
-    <MajorUpgrade DowngradeErrorMessage="[LP_DowngradeError]"/>
+    <MajorUpgrade DowngradeErrorMessage="[LP_DowngradeError]" AllowSameVersionUpgrades="yes"/>
 
     <!-- Require the x64 Visual C++ v14 runtime before installing or upgrading,
          while always allowing uninstall/maintenance of an existing install.
@@ -213,7 +219,9 @@ $(for i in $(seq 1 "$n"); do echo "      <ComponentRef Id=\"C$i\"/>"; done)
     <Binary Id="L10nRu" SourceFile="$(xml "$here/l10n/ru.tsv")"/>
 
     <CustomAction Id="SetUnregisterShellData" Property="UnregisterShell" Value="[INSTALLDIR]litematic_shell.dll"/>
-    <CustomAction Id="UnregisterShell" BinaryKey="MsiHelperDll" DllEntry="UnregisterShell" Execute="deferred" Return="ignore" Impersonate="yes"/>
+    <!-- Fails only when cleanup genuinely fails. A missing, foreign, or corrupt
+         journal is logged and skipped so the product always stays removable. -->
+    <CustomAction Id="UnregisterShell" BinaryKey="MsiHelperDll" DllEntry="UnregisterShell" Execute="deferred" Return="check" Impersonate="yes"/>
 
     <!-- Each deferred action saves the prior registry values and journal first;
          its rollback action restores them exactly, and CommitShell discards them. -->
@@ -255,4 +263,4 @@ wixl -a x64 --extdir "$work/ext" --ext ui -o "$out" "$wxs"
 # wixl drops Control/@Sorted. Without that bit, Windows Installer shows ListBox
 # rows alphabetically instead of in Order, which scrambles the setup log.
 msibuild "$out" -q "UPDATE \`Control\` SET \`Attributes\` = 65543 WHERE \`Dialog_\` = 'InstallLogDlg' AND \`Control\` = 'LogList'"
-echo "$out ($version)"
+echo "$out ($version, MSI $msi_version)"

@@ -392,6 +392,10 @@ impl Pane {
                     && (self.submitted.get() == Some(self.view.get())
                         || !self.request.scene_ready()),
             );
+            if frame.is_none() {
+                // Let a retry submit this same view again.
+                self.submitted.set(None);
+            }
         }
         if let Some(frame) = frame.filter(|_| {
             quick
@@ -428,7 +432,10 @@ impl Pane {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER);
                 self.timer.set(false);
-                if self.failed.get() {
+                // A quick image stays useful when the 3D scene cannot be prepared.
+                if self.failed.get()
+                    && (self.request.scene_ready() || self.image.borrow().is_none())
+                {
                     self.set_status(hwnd, Status::Unavailable);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -444,7 +451,8 @@ impl Pane {
         } else {
             Quality::Detailed
         };
-        if self.view.replace(view) != view {
+        // Any camera input retries a failed view, even when it does not move.
+        if self.view.replace(view) != view || self.failed.get() {
             let _ = self.schedule();
         }
     }
@@ -501,7 +509,10 @@ impl Pane {
         let (cw, ch) = (rect.right, rect.bottom);
         let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY).max(96);
         let scale = f64::from(dpi) / 96.0;
-        let image = self.image.borrow().clone().filter(|_| !self.failed.get());
+        // The status changes only when a frame arrives, so a retry keeps the
+        // error label up instead of flashing the frame that preceded it.
+        let unavailable = self.status.get() == Status::Unavailable;
+        let image = self.image.borrow().clone().filter(|_| !unavailable);
         let badge = image
             .as_ref()
             .and_then(|_| self.request.stats())
@@ -613,9 +624,9 @@ impl Pane {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         } else if image.is_none() {
-            let label = if self.failed.get() && self.request.scene_ready() {
-                "Unable to draw this view. Press R to reset."
-            } else if self.failed.get() {
+            let label = if unavailable && self.request.scene_ready() {
+                "Unable to draw this view. Double-click or press R to reset."
+            } else if unavailable {
                 "Preview unavailable"
             } else {
                 "Rendering preview…"
@@ -747,6 +758,8 @@ unsafe extern "system" fn proc(
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
+            // Take focus so R also works after only hovering and scrolling.
+            let _ = KeyboardAndMouse::SetFocus(Some(hwnd));
             pane.camera(|c| *c = Camera::default());
             LRESULT(0)
         }

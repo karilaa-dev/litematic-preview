@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('Install','Uninstall')]$Mode, [string]$Dll, [switch]$Replace)
+param([Parameter(Mandatory)][ValidateSet('Install','Uninstall')]$Mode, [string]$Dll, [switch]$Replace, [switch]$Force)
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitProcess) { throw 'Run 64-bit PowerShell.' }
 
@@ -93,6 +93,25 @@ function Restore($State) {
     }
 }
 
+# The journal is UTF-8 without a BOM, matching the MSI helper.
+$utf8 = [Text.UTF8Encoding]::new($false)
+
+function Read-Journal {
+    [IO.File]::ReadAllText($journal, $utf8) | ConvertFrom-Json
+}
+
+# Mirrors paths_match_ignore_case in crates/msi-helper/src/reg.rs.
+function Test-SamePath([string]$A, [string]$B) {
+    $norm = {
+        param([string]$Path)
+        $p = $Path.Trim().Trim('"')
+        if ($p.StartsWith('\\?\')) { $p = $p.Substring(4) }
+        $p = $p.Replace('/','\')
+        try { [IO.Path]::GetFullPath($p) } catch { $p }
+    }
+    (& $norm $A) -ieq (& $norm $B)
+}
+
 function Test-VcRuntimeX64([string]$DllPath) {
     $dllDir = [IO.Path]::GetDirectoryName($DllPath)
     if ($dllDir -and (Test-Path -LiteralPath (Join-Path $dllDir 'vcruntime140.dll'))) {
@@ -106,7 +125,15 @@ try {
     try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
     if (-not $locked) { throw 'Another registration operation is running.' }
     if ($Mode -eq 'Uninstall') {
-        if (Test-Path -LiteralPath $journal) { Restore (Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json) }
+        if (Test-Path -LiteralPath $journal) {
+            $state = Read-Journal
+            # A portable copy elsewhere must not remove the active installation.
+            if ($Dll -and -not $Force -and -not (Test-SamePath $state.Library $Dll)) {
+                Write-Warning "The active registration belongs to $($state.Library); leaving it intact. Run uninstall.ps1 -Force to remove it anyway."
+            } else {
+                Restore $state
+            }
+        }
     } else {
         $Dll = (Get-Item -LiteralPath $Dll).FullName
         if ([IO.Path]::GetFileName($Dll) -ine 'litematic_shell.dll') { throw 'Expected litematic_shell.dll.' }
@@ -114,7 +141,7 @@ try {
             throw 'Litematic Preview requires the Microsoft Visual C++ Redistributable (x64). Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again.'
         }
         # The MSI replaces an earlier ZIP installation instead of failing on it.
-        if ($Replace -and (Test-Path -LiteralPath $journal)) { Restore (Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json) }
+        if ($Replace -and (Test-Path -LiteralPath $journal)) { Restore (Read-Journal) }
         if (Test-Path -LiteralPath $journal) { throw 'An installation journal exists. Run uninstall.ps1 before replacing this build.' }
         $entries = @(Plan $Dll $extensions)
         $state = Snapshot $entries
@@ -123,7 +150,7 @@ try {
         # with uninstall.ps1 even after a terminated install process.
         $temp = Join-Path $stateDir ('registration-' + [Guid]::NewGuid() + '.tmp')
         try {
-            [IO.File]::WriteAllText($temp,($state | ConvertTo-Json -Depth 6))
+            [IO.File]::WriteAllText($temp,($state | ConvertTo-Json -Depth 6),$utf8)
             [IO.File]::Move($temp,$journal)
         } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp } }
         try {

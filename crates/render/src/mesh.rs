@@ -1319,11 +1319,14 @@ fn build_multi_region(
                     .min(r.size[k] as usize)
             });
             let hi: [usize; 3] = std::array::from_fn(|k| {
-                ((i64::from(other.min[k]) + i64::from(other.raw_size[k]) - i64::from(r.min[k]))
-                    .min(i64::from(r.raw_size[k]))
-                    .max(0) as usize
-                    / r_scale as usize)
-                    .min(r.size[k] as usize)
+                let end =
+                    i64::from(other.min[k]) + i64::from(other.raw_size[k]) - i64::from(r.min[k]);
+                if end >= i64::from(r.raw_size[k]) {
+                    // Reaching the region's end also covers a clipped trailing cell.
+                    r.size[k] as usize
+                } else {
+                    (end.max(0) as usize / r_scale as usize).min(r.size[k] as usize)
+                }
             });
             if lo[0] >= hi[0] || lo[1] >= hi[1] || lo[2] >= hi[2] {
                 continue;
@@ -1480,7 +1483,8 @@ fn build_multi_dense(
                         grid[gidx] = state as u16;
                     } else {
                         let dist = wx + wy + wz;
-                        if grid[gidx] == 0 || dist > best_dist[gidx] {
+                        // Ties go to later regions, which override earlier ones.
+                        if grid[gidx] == 0 || dist >= best_dist[gidx] {
                             grid[gidx] = state as u16;
                             best_dist[gidx] = dist;
                         }
@@ -1554,7 +1558,7 @@ fn build_multi_sparse(
                     let cell = p.div_euclid(I64Vec3::splat(stride));
                     let distance = p.element_sum();
                     let sample = cells.entry(cell).or_insert((state, distance));
-                    if distance > sample.1 {
+                    if distance >= sample.1 {
                         *sample = (state, distance);
                     }
                     if cells.len() > budget {

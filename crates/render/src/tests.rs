@@ -877,3 +877,340 @@ fn fast_thumbnails_flatten_solid_textures_while_detailed_and_orbit_keep_uvs() {
         let _ = (detailed, orbit);
     }
 }
+
+#[cfg(feature = "prepare-assets")]
+fn png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer
+        .write_image_data(&rgba.repeat((width * height) as usize))
+        .unwrap();
+    drop(writer);
+    out
+}
+
+/// Write `files` (paths below `assets/`) into a ZIP and prepare it.
+#[cfg(feature = "prepare-assets")]
+fn prepare_zip(files: &[(&str, Vec<u8>)]) -> (tempfile::TempDir, Result<Assets>) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("resources.zip");
+    let destination = dir.path().join("assets.pack");
+    let mut z = ZipWriter::new(File::create(&source).unwrap());
+    for (path, bytes) in files {
+        z.start_file(format!("assets/{path}"), SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(bytes).unwrap();
+    }
+    z.finish().unwrap();
+    let assets = prepare_assets(&source, &destination).and_then(|()| Assets::read(&destination));
+    (dir, assets)
+}
+
+#[cfg(feature = "prepare-assets")]
+#[test]
+fn prepared_packs_keep_only_textures_placed_blocks_draw() {
+    let tile = png_bytes(16, 16, [90, 90, 90, 255]);
+    let json = |s: &str| s.as_bytes().to_vec();
+    let mut files = vec![
+        (
+            "minecraft/blockstates/stone.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/barrier.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/barrier"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/light.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/light"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/structure_void.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/structure_void"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/white_shulker_box.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/white_shulker_box"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/heavy_core.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/heavy_core"}}}"#),
+        ),
+        (
+            "minecraft/models/block/cube_all.json",
+            json(
+                r##"{"textures":{"particle":"#all"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all"},"down":{"texture":"#all"},"north":{"texture":"#all"},"south":{"texture":"#all"},"east":{"texture":"#all"},"west":{"texture":"#all"}}}]}"##,
+            ),
+        ),
+        (
+            "minecraft/models/block/stone.json",
+            json(
+                r#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/stone","unused":"minecraft:block/unused_extra","particle":"minecraft:block/stone_particle"}}"#,
+            ),
+        ),
+        (
+            "minecraft/models/block/stone_inventory.json",
+            json(
+                r#"{"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/stone_inventory_tex"}}"#,
+            ),
+        ),
+        (
+            "minecraft/models/block/barrier.json",
+            json(r#"{"textures":{"particle":"minecraft:item/barrier"}}"#),
+        ),
+        (
+            "minecraft/models/block/light.json",
+            json(r#"{"textures":{"particle":"minecraft:item/light_00"}}"#),
+        ),
+        (
+            "minecraft/models/block/structure_void.json",
+            json(r#"{"textures":{"particle":"minecraft:item/structure_void"}}"#),
+        ),
+        (
+            "minecraft/models/block/white_shulker_box.json",
+            json(r#"{"textures":{"particle":"minecraft:block/white_shulker_box_particle"}}"#),
+        ),
+        (
+            "minecraft/models/block/heavy_core.json",
+            json(
+                r#"{"textures":{"all":"minecraft:block/heavy_core"},"elements":[{"from":[4,0,4],"to":[12,8,12],"faces":{"up":{"texture":"all"}}}]}"#,
+            ),
+        ),
+    ];
+    for name in [
+        "block/stone",
+        "block/stone_particle",
+        "block/unused_extra",
+        "block/stone_inventory_tex",
+        "block/white_shulker_box",
+        "block/white_shulker_box_particle",
+        "block/heavy_core",
+        "item/barrier",
+        "item/light_00",
+        "item/structure_void",
+    ] {
+        files.push((
+            Box::leak(format!("minecraft/textures/{name}.png").into_boxed_str()),
+            tile.clone(),
+        ));
+    }
+    // Unreferenced, far beyond the decoder's pixel limit: must never be opened.
+    files.push((
+        "minecraft/textures/block/unused.png",
+        png_bytes(4096, 16, [1, 2, 3, 255]),
+    ));
+    let (_dir, assets) = prepare_zip(&files);
+    let assets = assets.unwrap();
+    for kept in [
+        "minecraft:block/stone",
+        "minecraft:block/white_shulker_box",
+        "minecraft:block/heavy_core",
+    ] {
+        assert!(assets.tile_id(kept).is_some(), "{kept} should be packed");
+    }
+    for dropped in [
+        "minecraft:block/stone_particle",
+        "minecraft:block/unused_extra",
+        "minecraft:block/stone_inventory_tex",
+        "minecraft:block/white_shulker_box_particle",
+        "minecraft:block/unused",
+        "minecraft:item/barrier",
+        "minecraft:item/light_00",
+        "minecraft:item/structure_void",
+    ] {
+        assert!(
+            assets.tile_id(dropped).is_none(),
+            "{dropped} should be skipped"
+        );
+    }
+    assert!(assets.model_json("minecraft:block/stone").is_some());
+    assert!(assets
+        .model_json("minecraft:block/stone_inventory")
+        .is_none());
+    assert!(assets.model_json("minecraft:block/barrier").is_none());
+    assert!(assets.state_json("minecraft:barrier").is_none());
+    let core = assets.model(&state("minecraft:heavy_core"));
+    assert_eq!(core.faces.len(), 1);
+    assert_eq!(
+        Some(core.faces[0].tile),
+        assets.tile_id("minecraft:block/heavy_core")
+    );
+}
+
+#[cfg(feature = "prepare-assets")]
+#[test]
+fn texture_only_packs_keep_block_tiles_but_not_overlays_or_items() {
+    let tile = png_bytes(16, 16, [200, 10, 10, 255]);
+    let files: Vec<(&str, Vec<u8>)> = [
+        "block/stone",
+        "block/oak_planks",
+        "block/destroy_stage_0",
+        "block/debug",
+        "block/debug2",
+        "block/torch_particle",
+        "block/chest_inventory",
+        "item/diamond",
+    ]
+    .into_iter()
+    .map(|name| {
+        let path: &str = Box::leak(format!("minecraft/textures/{name}.png").into_boxed_str());
+        (path, tile.clone())
+    })
+    .collect();
+    let (_dir, assets) = prepare_zip(&files);
+    let assets = assets.unwrap();
+    assert!(assets.tile_id("minecraft:block/stone").is_some());
+    assert!(assets.tile_id("minecraft:block/oak_planks").is_some());
+    for dropped in [
+        "minecraft:block/destroy_stage_0",
+        "minecraft:block/debug",
+        "minecraft:block/debug2",
+        "minecraft:block/torch_particle",
+        "minecraft:block/chest_inventory",
+        "minecraft:item/diamond",
+    ] {
+        assert!(
+            assets.tile_id(dropped).is_none(),
+            "{dropped} should be skipped"
+        );
+    }
+}
+
+#[cfg(feature = "prepare-assets")]
+#[test]
+fn preparing_assets_onto_their_own_source_fails_without_touching_it() {
+    let tile = png_bytes(16, 16, [1, 1, 1, 255]);
+    let (dir, assets) = prepare_zip(&[("minecraft/textures/block/stone.png", tile)]);
+    assets.unwrap();
+    let source = dir.path().join("resources.zip");
+    let before = fs::read(&source).unwrap();
+    assert!(prepare_assets(&source, &source).is_err());
+    let alias = dir.path().join("sub/../resources.zip");
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    assert!(prepare_assets(&source, &alias).is_err());
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.zip");
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+        assert!(prepare_assets(&source, &link).is_err());
+        let hard = dir.path().join("hard.zip");
+        fs::hard_link(&source, &hard).unwrap();
+        assert!(prepare_assets(&source, &hard).is_err());
+    }
+    assert_eq!(fs::read(&source).unwrap(), before);
+}
+
+#[test]
+fn technical_blocks_are_invisible_and_never_cull_neighbours() {
+    let r = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    let alone = r
+        .mesh(&line(&["minecraft:stone"]), Quality::Fast, &cancel)
+        .unwrap()
+        .vertices
+        .len();
+    for name in [
+        "minecraft:barrier",
+        "minecraft:light",
+        "minecraft:structure_void",
+        "minecraft:moving_piston",
+    ] {
+        let model = r.assets.model(&state(name));
+        assert!(model.faces.is_empty() && !model.opaque_cube, "{name}");
+        let mesh = r
+            .mesh(&line(&["minecraft:stone", name]), Quality::Fast, &cancel)
+            .unwrap();
+        assert_eq!(mesh.vertices.len(), alone, "{name} must not hide stone");
+    }
+    for name in [
+        "minecraft:chest",
+        "minecraft:white_shulker_box",
+        "minecraft:water",
+    ] {
+        assert!(!r.assets.model(&state(name)).faces.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn explicitly_empty_elements_draw_nothing() {
+    let mut assets = Assets::fallback();
+    let index = assets.dynamic_index_mut();
+    index.states.insert(
+        "demo:ghost".into(),
+        r#"{"variants":{"":{"model":"demo:block/ghost"}}}"#.into(),
+    );
+    index
+        .models
+        .insert("demo:block/ghost".into(), r#"{"elements":[]}"#.into());
+    let model = assets.model(&state("demo:ghost"));
+    assert!(model.faces.is_empty() && !model.opaque_cube && !model.full_cube);
+}
+
+#[test]
+fn later_air_regions_clear_clipped_trailing_cells_of_downsampled_regions() {
+    let air = |x: i32, width: u32| Region {
+        name: "air".into(),
+        min: [x, 0, 0],
+        size: [width, 1, 1],
+        raw_size: [width, 1, 1],
+        scale: 1,
+        raw_blocks: None,
+        blocks: Blocks::U8(vec![0; width as usize]),
+    };
+    let mut scene = line(&["minecraft:stone"]);
+    // Three stone voxels at scale 2: a full cell and a clipped one-voxel cell.
+    let reg = &mut scene.regions[0];
+    reg.raw_size = [3, 1, 1];
+    reg.size = [2, 1, 1];
+    reg.scale = 2;
+    reg.raw_blocks = Some(3);
+    reg.blocks = Blocks::U8(vec![1, 1]);
+    // Neither air region covers the stone alone, so both must be applied per cell.
+    scene.regions.extend([air(0, 2), air(2, 1)]);
+    assert_eq!(scene.stats().blocks, 0);
+    let r = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    for q in [Quality::Fast, Quality::Detailed] {
+        assert!(r.mesh(&scene, q, &cancel).unwrap().vertices.is_empty());
+    }
+    assert!(r
+        .orbit_mesh(&scene, &cancel)
+        .unwrap()
+        .mesh
+        .vertices
+        .is_empty());
+}
+
+#[test]
+fn concurrent_cpu_renders_share_one_worker_pool() {
+    let r = std::sync::Arc::new(cpu(Assets::fallback()));
+    let cancel = AtomicBool::new(false);
+    let mesh = std::sync::Arc::new(
+        r.mesh(
+            &line(&["minecraft:stone", "minecraft:glass", "minecraft:gold_block"]),
+            Quality::Detailed,
+            &cancel,
+        )
+        .unwrap(),
+    );
+    let expected = r.render(&mesh, 256, Quality::Detailed, &cancel).unwrap();
+    let threads: Vec<_> = (0..6)
+        .map(|_| {
+            let (r, mesh) = (r.clone(), mesh.clone());
+            std::thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                (0..8)
+                    .map(|_| r.render(&mesh, 256, Quality::Detailed, &cancel).unwrap())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    for t in threads {
+        for image in t.join().unwrap() {
+            assert_eq!(image.rgba, expected.rgba);
+        }
+    }
+}

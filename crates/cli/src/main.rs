@@ -4,7 +4,7 @@ use std::{
     env,
     ffi::OsString,
     fs::{self, File},
-    io::{BufWriter, Read, Write},
+    io::{BufWriter, Read},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -209,16 +209,90 @@ fn read_input(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write_png(path: &Path, image: &Image) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
-    let mut enc = png::Encoder::new(&mut writer, image.width, image.height);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut png = enc.write_header()?;
-    png.write_image_data(&image.rgba)?;
-    png.finish()?;
-    writer.flush()?;
+/// Refuse to overwrite the file being read, however the two paths are spelled.
+fn ensure_distinct(input: &Path, output: &Path) -> Result<()> {
+    ensure!(
+        !litematic_render::same_file(input, output),
+        "output {} is the input file",
+        output.display()
+    );
     Ok(())
+}
+
+/// Replace `path` only once the whole PNG is on disk, so a failed encode
+/// leaves any existing file untouched.
+fn write_png(path: &Path, image: &Image) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let (tmp, file) = (0..64)
+        .find_map(|i| {
+            let tmp = dir.join(format!(".{name}.{}-{i}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(file) => Some(Ok((tmp, file))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .context("could not allocate a temporary PNG")?
+        .with_context(|| format!("create a temporary file in {}", dir.display()))?;
+    let written = (|| -> Result<()> {
+        let mut writer = BufWriter::new(file);
+        let mut enc = png::Encoder::new(&mut writer, image.width, image.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut png = enc.write_header()?;
+        png.write_image_data(&image.rgba)?;
+        png.finish()?;
+        writer
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("write {}", path.display()))
+}
+
+/// CSV and PNG names for each bench input, unique even when stems repeat.
+fn bench_labels(inputs: &[PathBuf]) -> Vec<String> {
+    let text = |s: Option<&std::ffi::OsStr>| s.unwrap_or_default().to_string_lossy().into_owned();
+    let stems: Vec<String> = inputs.iter().map(|p| text(p.file_stem())).collect();
+    // `castle.litematic` and `castle.schem` keep their extensions.
+    let mut labels: Vec<String> = inputs
+        .iter()
+        .zip(&stems)
+        .map(|(p, stem)| {
+            if stems.iter().filter(|s| *s == stem).count() > 1 {
+                text(p.file_name())
+            } else {
+                stem.clone()
+            }
+        })
+        .collect();
+    // Same names in different folders are numbered in input order.
+    let mut taken: std::collections::HashSet<String> = labels.iter().cloned().collect();
+    for i in 0..labels.len() {
+        if labels[..i].contains(&labels[i]) {
+            let base = labels[i].clone();
+            let label = (2..)
+                .map(|n| format!("{base}-{n}"))
+                .find(|l| !taken.contains(l))
+                .unwrap();
+            taken.insert(label.clone());
+            labels[i] = label;
+        }
+    }
+    labels
 }
 
 fn print_row(name: &str, repeat: u32, profile: Quality, label: &str, t: &Timings) {
@@ -249,6 +323,7 @@ fn main() -> Result<()> {
         Command::Version => println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
         Command::PrepareAssets { input, output } => {
             let path = output.unwrap_or_else(asset_path);
+            ensure_distinct(&input, &path)?;
             litematic_render::prepare_assets(&input, &path)?;
             println!("{}", path.display());
         }
@@ -262,6 +337,7 @@ fn main() -> Result<()> {
                 (1..=MAX_SIDE).contains(&size),
                 "size must be 1..={MAX_SIDE}"
             );
+            ensure_distinct(&input, &output)?;
             let (image, stats) =
                 Engine::global().measured(&read_input(&input)?, size, quality, false, &cancel)?;
             write_png(&output, &image)?;
@@ -275,9 +351,9 @@ fn main() -> Result<()> {
             ensure!((1..=100).contains(&repeats), "repeats must be 1..=100");
             fs::create_dir_all(&output)?;
             println!("input,repeat,quality,condition,cache,adapter,lookup_ms,parse_ms,setup_ms,mesh_ms,render_ms,total_ms");
-            for input in inputs {
-                let bytes = read_input(&input)?;
-                let name = input.file_stem().unwrap_or_default().to_string_lossy();
+            let labels = bench_labels(&inputs);
+            for (input, name) in inputs.iter().zip(&labels) {
+                let bytes = read_input(input)?;
                 for rep in 1..=repeats {
                     for (profile, size) in [(Quality::Fast, 256), (Quality::Detailed, 640)] {
                         let engine = Engine::new(Some(asset_path()), None);
@@ -285,7 +361,7 @@ fn main() -> Result<()> {
                         {
                             let (image, times) =
                                 engine.measured(&bytes, side, profile, false, &cancel)?;
-                            print_row(&name, rep, profile, label, &times);
+                            print_row(name, rep, profile, label, &times);
                             if label == "cold" && rep == 1 {
                                 write_png(&output.join(format!("{name}-{profile:?}.png")), &image)?;
                             }
@@ -353,5 +429,73 @@ mod tests {
         assert!(args(&["render", "only-one"]).is_err());
         assert!(args(&["render", "a", "b", "--quality", "ultra"]).is_err());
         assert!(args(&["bench"]).is_err());
+    }
+
+    #[test]
+    fn bench_labels_stay_unique_when_stems_repeat() {
+        let paths = |s: &[&str]| s.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            bench_labels(&paths(&["castle.litematic", "castle.schem", "tower.schem"])),
+            ["castle.litematic", "castle.schem", "tower"]
+        );
+        assert_eq!(
+            bench_labels(&paths(&[
+                "a/small.litematic",
+                "b/small.litematic",
+                "small.litematic-2",
+            ])),
+            ["small.litematic", "small.litematic-3", "small.litematic-2"]
+        );
+    }
+
+    #[test]
+    fn outputs_that_are_the_input_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.litematic");
+        fs::write(&input, b"schematic").unwrap();
+        assert!(ensure_distinct(&input, &input).is_err());
+        assert!(ensure_distinct(&input, &dir.path().join(".").join("in.litematic")).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.png");
+            std::os::unix::fs::symlink(&input, &link).unwrap();
+            assert!(ensure_distinct(&input, &link).is_err());
+        }
+        let hard = dir.path().join("hard.png");
+        fs::hard_link(&input, &hard).unwrap();
+        assert!(ensure_distinct(&input, &hard).is_err());
+        assert!(ensure_distinct(&input, &dir.path().join("new.png")).is_ok());
+        assert_eq!(fs::read(&input).unwrap(), b"schematic");
+    }
+
+    #[test]
+    fn png_writes_replace_the_file_only_when_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.png");
+        fs::write(&path, b"previous").unwrap();
+        let broken = Image {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 3],
+        };
+        assert!(write_png(&path, &broken).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        let image = Image {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 128],
+        };
+        write_png(&path, &image).unwrap();
+        let mut reader = png::Decoder::new(std::io::BufReader::new(File::open(&path).unwrap()))
+            .read_info()
+            .unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        assert_eq!(buf, image.rgba);
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temp files"
+        );
     }
 }

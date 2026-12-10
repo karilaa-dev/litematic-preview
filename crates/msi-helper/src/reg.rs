@@ -312,10 +312,17 @@ pub fn restore(
 }
 
 pub fn read_journal(path: &Path) -> Result<Journal, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read registration journal: {e}"))?;
-    let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    serde_json::from_str(trimmed).map_err(|e| format!("Failed to parse registration journal: {e}"))
+    parse_journal(&read_journal_bytes(path)?)
+}
+
+fn read_journal_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("Failed to read registration journal: {e}"))
+}
+
+fn parse_journal(raw: &[u8]) -> Result<Journal, String> {
+    let trimmed = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+    serde_json::from_slice(trimmed)
+        .map_err(|e| format!("Failed to parse registration journal: {e}"))
 }
 
 pub fn write_journal_atomic(
@@ -563,6 +570,8 @@ where
 
 /// Restores a prior installation from `registration-v1.json`.
 /// If `expected_dll` is `Some`, only restores when the active journal belongs to that DLL.
+/// A journal that cannot be parsed is left in place and reported as `Ok(None)`,
+/// so it never blocks removing the product; read and restore failures are errors.
 pub fn uninstall_with_progress<F>(
     reg: &mut dyn RegistryBackend,
     local_app_data: &Path,
@@ -577,7 +586,13 @@ where
         on_step("No registration journal found; nothing to restore.");
         return Ok(None);
     }
-    let state = read_journal(&journal_path)?;
+    let state = match parse_journal(&read_journal_bytes(&journal_path)?) {
+        Ok(state) => state,
+        Err(e) => {
+            on_step(&format!("{e}; leaving the journal in place."));
+            return Ok(None);
+        }
+    };
     if let Some(expected) = expected_dll {
         if !expected.trim().is_empty() && !paths_match_ignore_case(&state.library, expected) {
             on_step("Active registration belongs to a different installation; leaving intact.");
@@ -879,12 +894,45 @@ mod tests {
         install_with_progress(&mut reg, tmp.path(), zip_dll, false, |_| true).unwrap();
         let res = uninstall_with_progress(&mut reg, tmp.path(), Some(msi_dll), |_| {}).unwrap();
         assert!(res.is_none());
+        assert!(tmp
+            .path()
+            .join(STATE_DIR_NAME)
+            .join("registration-v1.json")
+            .exists());
         assert_eq!(
             reg.get(
                 &format!(r"{CLASSES_KEY}\CLSID\{CLSID_THUMBNAIL}\InprocServer32"),
                 ""
             ),
             Some(zip_dll)
+        );
+    }
+
+    #[test]
+    fn corrupt_journal_never_blocks_uninstall() {
+        let tmp = TempDir::new().unwrap();
+        let mut reg = MemReg::default();
+        let (state_dir, journal) = journal_paths(tmp.path());
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(&journal, b"{not json").unwrap();
+        let mut steps = Vec::new();
+        let res = uninstall_with_progress(&mut reg, tmp.path(), None, |s| steps.push(s.to_owned()));
+        assert!(res.unwrap().is_none());
+        assert!(journal.exists());
+        assert!(steps
+            .iter()
+            .any(|s| s.contains("leaving the journal in place")));
+        // A UTF-8 byte order mark from an older script is still accepted.
+        let dll = r"C:\Tools\litematic_shell.dll";
+        fs::remove_file(&journal).unwrap();
+        install_with_progress(&mut reg, tmp.path(), dll, false, |_| true).unwrap();
+        let mut bom = b"\xef\xbb\xbf".to_vec();
+        bom.extend(fs::read(&journal).unwrap());
+        fs::write(&journal, bom).unwrap();
+        assert!(
+            uninstall_with_progress(&mut reg, tmp.path(), Some(dll), |_| {})
+                .unwrap()
+                .is_some()
         );
     }
 }

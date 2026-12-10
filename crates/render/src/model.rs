@@ -136,6 +136,33 @@ pub(crate) struct Model {
     pub within_unit_cube: bool,
 }
 
+/// Technical blocks the game never draws in the world.
+const INVISIBLE_BLOCKS: [&str; 7] = [
+    "minecraft:air",
+    "minecraft:cave_air",
+    "minecraft:void_air",
+    "minecraft:structure_void",
+    "minecraft:barrier",
+    "minecraft:light",
+    "minecraft:moving_piston",
+];
+
+pub(crate) fn is_invisible(name: &str) -> bool {
+    INVISIBLE_BLOCKS.contains(&name)
+}
+
+impl Model {
+    /// A model with nothing to draw that never hides its neighbours.
+    fn empty() -> Self {
+        Self {
+            faces: Vec::new(),
+            opaque_cube: false,
+            full_cube: false,
+            within_unit_cube: true,
+        }
+    }
+}
+
 const DIRS: [(&str, [i32; 3]); 6] = [
     ("south", [0, 0, 1]),
     ("north", [0, 0, -1]),
@@ -302,6 +329,9 @@ impl Assets {
     }
 
     fn resolve_resource(&self, state: &BlockState) -> Option<Model> {
+        if is_invisible(&state.name) {
+            return Some(Model::empty());
+        }
         let state_raw = self.state_json(&state.name)?;
         let doc: BlockStateDoc = serde_json::from_str(state_raw).ok()?;
         let mut instances: Vec<&VariantItem> = Vec::new();
@@ -334,6 +364,7 @@ impl Assets {
         let mut opaque_cube = false;
         let mut full_cube = false;
         let mut within_unit_cube = true;
+        let mut explicitly_empty = false;
         for item in instances.into_iter().take(64) {
             if item.x % 90 != 0 || item.y % 90 != 0 || item.z % 90 != 0 {
                 return None;
@@ -365,6 +396,7 @@ impl Assets {
             }
             let elements_owner = elements_owner?;
             let elements = elements_owner.elements.as_ref()?;
+            explicitly_empty |= elements.is_empty();
             for el in elements {
                 let lo = check_vec3(el.from)?;
                 let hi = check_vec3(el.to)?;
@@ -421,7 +453,11 @@ impl Assets {
                     let mut tex = f.texture.as_str();
                     let mut force_translucent = false;
                     for _ in 0..32 {
-                        if let Some(key) = tex.strip_prefix('#') {
+                        // Vanilla heavy_core names its texture variable without '#'.
+                        let key = tex.strip_prefix('#').or_else(|| {
+                            (!tex.contains([':', '/']) && textures.contains_key(tex)).then_some(tex)
+                        });
+                        if let Some(key) = key {
                             tex = match textures.get(key)? {
                                 TextureRef::Name(name) => name,
                                 TextureRef::Sprite {
@@ -501,7 +537,11 @@ impl Assets {
                 opaque_cube |= is_full && all_opaque;
             }
         }
-        (!faces.is_empty()).then_some(Model {
+        if faces.is_empty() {
+            // `"elements": []` deliberately draws nothing.
+            return explicitly_empty.then(Model::empty);
+        }
+        Some(Model {
             faces,
             opaque_cube,
             full_cube,
@@ -547,6 +587,9 @@ impl Assets {
     }
 
     pub fn fallback_model(&self, state: &BlockState) -> Model {
+        if is_invisible(&state.name) {
+            return Model::empty();
+        }
         let name = state.name.split(':').next_back().unwrap_or(&state.name);
         let tile = self
             .tile_id(&format!(

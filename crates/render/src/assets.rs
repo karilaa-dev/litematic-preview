@@ -745,13 +745,23 @@ mod import {
         let mut chunks: Vec<(&[u8], usize, Vec<u8>)> = Vec::new();
         let mut cur = Vec::new();
         let mut first_key: Option<&[u8]> = None;
+        let mut total_raw = 0usize;
+        let mut push = |chunks: &mut Vec<_>, key, raw: &[u8]| -> Result<()> {
+            // Mirror `ChunkedMap::parse` so a written pack always reads back.
+            total_raw += raw.len();
+            ensure!(
+                raw.len() <= 4 << 20 && total_raw <= MAX_INDEX,
+                "asset chunk exceeds limit"
+            );
+            chunks.push((key, raw.len(), deflate_best(raw)?));
+            Ok(())
+        };
         for (k, v) in items {
             let kb = k.as_bytes();
             let vb = v.as_bytes();
             let entry_len = 6 + kb.len() + vb.len();
             if !cur.is_empty() && cur.len() + entry_len > CHUNK_TARGET {
-                let z = deflate_best(&cur)?;
-                chunks.push((first_key.take().unwrap(), cur.len(), z));
+                push(&mut chunks, first_key.take().unwrap(), &cur)?;
                 cur.clear();
             }
             if first_key.is_none() {
@@ -763,8 +773,7 @@ mod import {
             cur.extend_from_slice(vb);
         }
         if !cur.is_empty() {
-            let z = deflate_best(&cur)?;
-            chunks.push((first_key.unwrap(), cur.len(), z));
+            push(&mut chunks, first_key.unwrap(), &cur)?;
         }
         ensure!(chunks.len() <= u16::MAX as usize, "too many asset chunks");
         out.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
@@ -804,15 +813,13 @@ mod import {
         Ok(Some(buf))
     }
 
-    fn collect_refs(doc: &serde_json::Value, field: &str, out: &mut BTreeSet<String>) {
+    fn collect_refs<'a>(doc: &'a serde_json::Value, field: &str, out: &mut BTreeSet<&'a str>) {
         match doc {
             serde_json::Value::Object(obj) => {
                 for (k, v) in obj {
                     if k == field {
-                        if let Some(s) =
-                            v.as_str().filter(|s| s.len() <= 512 && !s.starts_with('#'))
-                        {
-                            out.insert(crate::model::namespace(s));
+                        if let Some(s) = v.as_str().filter(|s| s.len() <= 512) {
+                            out.insert(s);
                         }
                     } else {
                         collect_refs(v, field, out);
@@ -828,11 +835,82 @@ mod import {
         }
     }
 
-    fn strip_model_json(mut doc: serde_json::Value) -> String {
+    fn strip_model_json(doc: &mut serde_json::Value) {
         if let Some(obj) = doc.as_object_mut() {
             obj.retain(|k, _| matches!(k.as_str(), "parent" | "textures" | "elements"));
         }
-        serde_json::to_string(&doc).unwrap_or_default()
+    }
+
+    /// Whether a texture can appear on a placed block rather than only in
+    /// inventories, GUIs, particles, or block-breaking overlays.
+    fn is_building_texture(key: &str) -> bool {
+        let path = key.split_once(':').map_or(key, |(_, p)| p);
+        !(path.starts_with("item/")
+            || path.starts_with("gui/")
+            || path.contains("inventory")
+            || path.starts_with("block/destroy_stage_")
+            || path.starts_with("block/destroy_oit_stage_")
+            || matches!(path, "block/debug" | "block/debug2")
+            || path.ends_with("_particle"))
+    }
+
+    fn texture_value(v: &serde_json::Value) -> Option<&str> {
+        v.as_str()
+            .or_else(|| v["sprite"].as_str())
+            .filter(|s| s.len() <= 512)
+    }
+
+    /// Collect the textures drawn by the elements a root model inherits,
+    /// resolving `#name` references exactly like `model::resolve_resource`.
+    /// Returns whether the chain defines `elements` at all.
+    fn collect_face_textures(
+        root: &str,
+        docs: &BTreeMap<String, serde_json::Value>,
+        out: &mut BTreeSet<String>,
+    ) -> bool {
+        let mut textures = serde_json::Map::new();
+        let mut elements = None;
+        let mut seen = BTreeSet::new();
+        let mut id = root.to_owned();
+        while seen.len() < 32 && seen.insert(id.clone()) {
+            let Some(doc) = docs.get(&id) else { break };
+            if let Some(map) = doc["textures"].as_object() {
+                for (k, v) in map {
+                    textures.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            if elements.is_none() && !doc["elements"].is_null() {
+                elements = Some(&doc["elements"]);
+            }
+            match doc["parent"].as_str().filter(|s| s.len() <= 512) {
+                Some(p) => id = crate::model::namespace(p),
+                None => break,
+            }
+        }
+        let Some(elements) = elements else {
+            return false;
+        };
+        let mut faces = BTreeSet::new();
+        collect_refs(elements, "texture", &mut faces);
+        for face in faces {
+            let mut tex = face;
+            for _ in 0..32 {
+                let key = tex.strip_prefix('#').or_else(|| {
+                    (!tex.contains([':', '/']) && textures.contains_key(tex)).then_some(tex)
+                });
+                match key.and_then(|k| textures.get(k)) {
+                    Some(v) => match texture_value(v) {
+                        Some(next) => tex = next,
+                        None => break,
+                    },
+                    None => break,
+                }
+            }
+            if !tex.starts_with('#') {
+                out.insert(crate::model::namespace(tex));
+            }
+        }
+        true
     }
 
     fn decode_png_tile(buf: &[u8], key: &str) -> Result<([u8; TILE * TILE * 4], u8)> {
@@ -893,7 +971,16 @@ mod import {
     }
 
     /// Prepare a Minecraft Java client JAR or ZIP resource pack at its normal assets/ root.
+    ///
+    /// Only assets a placed block can draw are packed: models reachable from
+    /// visible blockstates, the textures their faces use, and the plain block
+    /// tile for blocks whose models have no elements. Inventory, item, GUI,
+    /// particle, and breaking-overlay textures are left out.
     pub fn prepare_assets(source: &Path, destination: &Path) -> Result<()> {
+        ensure!(
+            !crate::same_file(source, destination),
+            "asset source and destination are the same file"
+        );
         let file = File::open(source)?;
         ensure!(
             file.metadata()?.len() <= 512 << 20,
@@ -910,8 +997,7 @@ mod import {
         let mut total = 0;
 
         let mut states = BTreeSet::new();
-        let mut models = BTreeSet::new();
-        let mut textures = BTreeSet::new();
+        let mut block_textures = BTreeSet::new();
         for name in zip.file_names() {
             let Some((ns, path)) = name.strip_prefix("assets/").and_then(|p| p.split_once('/'))
             else {
@@ -924,60 +1010,82 @@ mod import {
             {
                 states.insert(format!("{ns}:{p}"));
             } else if let Some(p) = path
-                .strip_prefix("models/")
-                .and_then(|s| s.strip_suffix(".json"))
-                .filter(|s| s.starts_with("block/"))
-            {
-                models.insert(format!("{ns}:{p}"));
-            } else if let Some(p) = path
                 .strip_prefix("textures/")
                 .and_then(|s| s.strip_suffix(".png"))
                 .filter(|s| s.starts_with("block/"))
             {
-                textures.insert(format!("{ns}:{p}"));
+                block_textures.insert(format!("{ns}:{p}"));
             }
         }
+        // A texture-only resource pack has no blockstates to trace, so every
+        // block tile it ships may replace a built-in texture.
+        let mut textures = if states.is_empty() {
+            block_textures
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut roots = Vec::new();
         for key in states {
+            if crate::model::is_invisible(&key) {
+                continue;
+            }
             if let Some(buf) = resource(&mut zip, &key, "blockstates", "json", &mut total)? {
                 let raw = String::from_utf8(buf)?;
+                let mut models = BTreeSet::new();
                 let compact = match serde_json::from_str::<serde_json::Value>(&raw) {
                     Ok(doc) => {
-                        collect_refs(&doc, "model", &mut models);
+                        let mut refs = BTreeSet::new();
+                        collect_refs(&doc, "model", &mut refs);
+                        models.extend(refs.into_iter().map(crate::model::namespace));
                         serde_json::to_string(&doc)?
                     }
                     Err(_) => raw,
                 };
-                states_map.insert(key, compact);
+                states_map.insert(key.clone(), compact);
+                roots.push((key, models));
             }
         }
-        while let Some(key) = models.pop_first() {
+
+        let mut docs = BTreeMap::new();
+        let mut pending: BTreeSet<String> = roots.iter().flat_map(|(_, m)| m.clone()).collect();
+        while let Some(key) = pending.pop_first() {
             if models_map.contains_key(&key) {
                 continue;
             }
             if let Some(buf) = resource(&mut zip, &key, "models", "json", &mut total)? {
                 let raw = String::from_utf8(buf)?;
                 let compact = match serde_json::from_str::<serde_json::Value>(&raw) {
-                    Ok(doc) => {
+                    Ok(mut doc) => {
                         if let Some(p) = doc["parent"].as_str().filter(|s| s.len() <= 512) {
-                            models.insert(crate::model::namespace(p));
+                            pending.insert(crate::model::namespace(p));
                         }
-                        if let Some(map) = doc["textures"].as_object() {
-                            for p in map
-                                .values()
-                                .filter_map(|x| x.as_str().or_else(|| x["sprite"].as_str()))
-                                .filter(|s| s.len() <= 512 && !s.starts_with('#'))
-                            {
-                                textures.insert(crate::model::namespace(p));
-                            }
-                        }
-                        collect_refs(&doc["elements"], "texture", &mut textures);
-                        strip_model_json(doc)
+                        strip_model_json(&mut doc);
+                        let compact = serde_json::to_string(&doc)?;
+                        docs.insert(key.clone(), doc);
+                        compact
                     }
                     Err(_) => raw,
                 };
                 models_map.insert(key, compact);
             }
         }
+
+        for (state, models) in &roots {
+            let mut has_elements = false;
+            for root in models {
+                has_elements |= collect_face_textures(root, &docs, &mut textures);
+            }
+            // Element-less models (chests, shulker boxes, conduits) are drawn
+            // by `fallback_model` with the block's own tile.
+            if !has_elements {
+                if let Some((ns, name)) = state.split_once(':') {
+                    textures.insert(format!("{ns}:block/{name}"));
+                }
+            }
+        }
+        textures.retain(|key| is_building_texture(key));
+
         for key in textures {
             if let Some(buf) = resource(&mut zip, &key, "textures", "png", &mut total)? {
                 let tile_id = tile_pixels.len();
@@ -988,6 +1096,7 @@ mod import {
                 tiles_map.insert(key, tile_id as u16);
             }
         }
+        drop(zip);
         ensure!(
             !states_map.is_empty() || !models_map.is_empty() || tile_pixels.len() > 1,
             "archive contains no block assets"
@@ -1045,6 +1154,8 @@ mod import {
         file.write_all(&payload)?;
         file.sync_all()?;
         drop(file);
+        let path = tmp.0.as_deref().unwrap();
+        Assets::read(path).context("prepared asset pack failed validation")?;
         fs::rename(tmp.0.as_ref().unwrap(), destination)?;
         tmp.0 = None;
         Ok(())

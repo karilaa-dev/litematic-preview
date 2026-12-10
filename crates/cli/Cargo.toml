@@ -8,3 +8,6 @@ anyhow.workspace = true
 litematic-engine = { path = "../engine" }
 litematic-render = { path = "../render", features = ["prepare-assets"] }
 png.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

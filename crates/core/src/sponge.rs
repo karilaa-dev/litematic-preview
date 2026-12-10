@@ -199,7 +199,8 @@ impl<'a> Cursor<'a, '_> {
 
 /// True when the root compound is a Sponge schematic rather than a Litematica
 /// document: WorldEdit names v2's root "Schematic", v3 nests a "Schematic"
-/// compound, and v1/v2 store "BlockData" at the top level.
+/// compound, and v1/v2 store "BlockData" at the top level. A top-level
+/// "Regions" compound marks a Litematica document, as in `stream::is_sponge_stream`.
 pub(super) fn is_sponge(nbt: &[u8], cancel: &AtomicBool) -> bool {
     let mut c = cursor(nbt, cancel);
     (|| -> Result<bool> {
@@ -215,6 +216,10 @@ pub(super) fn is_sponge(nbt: &[u8], cancel: &AtomicBool) -> bool {
             let key = c.string()?;
             if (tag == 10 && key == b"Schematic") || (tag == 7 && key == b"BlockData") {
                 return Ok(true);
+            }
+            // Litematica documents never need their (large) regions skipped here.
+            if tag == 10 && key == b"Regions" {
+                return Ok(false);
             }
             c.value(tag, 1, At::Other)?;
         }

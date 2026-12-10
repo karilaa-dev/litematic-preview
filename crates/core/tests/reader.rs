@@ -321,8 +321,9 @@ fn oversized_expanded_litematic_streams_without_buffering_full_nbt() {
     gz.write_all(&[12]).unwrap();
     write_str(&mut gz, "BlockStates");
     gz.write_all(&(word_count as i32).to_be_bytes()).unwrap();
-    // Word 0 has palette index 1 at voxel 0, rest are air (0).
-    gz.write_all(&1i64.to_be_bytes()).unwrap();
+    // Word 0 has palette index 1 at voxel 0 and structure_void (2) at voxel 1;
+    // the rest are air (0).
+    gz.write_all(&(1i64 | 2 << 9).to_be_bytes()).unwrap();
     let zero_chunk = [0u8; 64 * 1024];
     let mut remaining_bytes = (word_count - 1) * 8;
     while remaining_bytes > 0 {
@@ -354,6 +355,8 @@ fn oversized_expanded_litematic_streams_without_buffering_full_nbt() {
         write_str(&mut gz, "Name");
         if i == 0 {
             write_str(&mut gz, "minecraft:air");
+        } else if i == 2 {
+            write_str(&mut gz, "minecraft:structure_void");
         } else {
             write_str(&mut gz, &format!("mod:block_{i}"));
         }
@@ -506,4 +509,81 @@ fn streamed_palette_entry_with_oversized_properties_is_rejected() {
     let payload = gz.finish().unwrap();
     let err = parse(&payload, &RUN).unwrap_err().to_string();
     assert!(err.contains("palette data exceeds 8 MiB"), "{err}");
+}
+
+fn coarse_stone_scene(raw: u32, later: litematic_core::Region) -> litematic_core::Scene {
+    use litematic_core::{BlockState, Blocks, Region, Scene};
+    let state = |name: &str| BlockState {
+        name: name.into(),
+        properties: Default::default(),
+    };
+    let size = raw.div_ceil(2);
+    Scene {
+        version: 7,
+        data_version: 3955,
+        palette: vec![state("minecraft:air"), state("minecraft:stone")],
+        preview: None,
+        regions: vec![
+            Region {
+                name: "A".into(),
+                min: [0; 3],
+                size: [size; 3],
+                raw_size: [raw; 3],
+                scale: 2,
+                raw_blocks: Some(u64::from(raw).pow(3)),
+                blocks: Blocks::U8(vec![1; (size * size * size) as usize]),
+            },
+            later,
+        ],
+    }
+}
+
+fn air_region(min: [i32; 3], raw: u32) -> litematic_core::Region {
+    litematic_core::Region {
+        name: "B".into(),
+        min,
+        size: [raw; 3],
+        raw_size: [raw; 3],
+        scale: 1,
+        raw_blocks: None,
+        blocks: litematic_core::Blocks::U8(vec![0; (raw * raw * raw) as usize]),
+    }
+}
+
+#[test]
+fn stats_clip_downsampled_cells_to_the_region_and_count_partial_overrides() {
+    // 3 voxels at scale 2 leave a one-voxel trailing cell that air fully replaces.
+    for raw in [1, 3] {
+        let scene = coarse_stone_scene(raw, air_region([0; 3], raw));
+        assert_eq!(scene.stats().blocks, 0, "raw size {raw}");
+    }
+    // Air over one voxel of a 2x2x2 cell, its minimum corner, leaves seven.
+    let scene = coarse_stone_scene(2, air_region([0; 3], 1));
+    assert_eq!(scene.stats().blocks, 7);
+    let scene = coarse_stone_scene(4, air_region([1; 3], 1));
+    assert_eq!(scene.stats().blocks, 63);
+}
+
+#[test]
+fn stats_stop_when_cancelled() {
+    let scene = coarse_stone_scene(4, air_region([1; 3], 1));
+    let cancel = AtomicBool::new(true);
+    assert!(scene.stats_cancellable(&cancel).is_err());
+}
+
+#[test]
+fn structure_void_reads_as_air() {
+    let mut r = region(0, 2, vec![1 | (3 << 2)]);
+    fields(&mut r).insert(
+        "BlockStatePalette".into(),
+        nbt!([{"Name":"minecraft:air"},{"Name":"minecraft:stone"},{"Name":"minecraft:barrier"},{"Name":"minecraft:structure_void"}]),
+    );
+    let scene = parse(&emit(&file(nbt!({"R": r}))), &RUN).unwrap();
+    assert_eq!(scene.block_at([0, -2, 4]), 1);
+    assert_eq!(scene.block_at([1, -2, 4]), 0);
+    assert_eq!(scene.stats().blocks, 1);
+    assert!(scene
+        .palette
+        .iter()
+        .all(|s| s.name != "minecraft:structure_void"));
 }

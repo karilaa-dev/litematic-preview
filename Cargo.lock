@@ -649,10 +649,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "flate2",
  "litematic-core",
  "litematic-render",
+ "png",
  "tempfile",
  "windows 0.62.2",
+ "zip",
 ]
 
 [[package]]
@@ -673,6 +676,7 @@ dependencies = [
  "litematic-engine",
  "litematic-render",
  "png",
+ "tempfile",
 ]
 
 [[package]]
@@ -691,6 +695,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "wgpu",
+ "windows-sys",
  "zip",
 ]
 

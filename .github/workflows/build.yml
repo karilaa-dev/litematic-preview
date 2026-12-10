@@ -75,6 +75,14 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: bash -n installer/build-msi.sh installer/publish-release.sh installer/sign.sh
+      - name: Check release tag verification
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          python3 installer/check-release-tag.py "v$version"
+          if python3 installer/check-release-tag.py "v$version.1"; then
+            echo 'a mismatched release tag was accepted' >&2
+            exit 1
+          fi
 
   windows-x64:
     name: Build and test Windows x64
@@ -92,7 +100,7 @@ jobs:
         if: github.ref_type == 'tag'
         shell: pwsh
         run: |
-          python -c "import os, tomllib; v = tomllib.load(open('Cargo.toml', 'rb'))['workspace']['package']['version']; assert os.environ['GITHUB_REF_NAME'] == 'v' + v, f'Tag {os.environ[\"GITHUB_REF_NAME\"]} must match Cargo.toml version v{v}'"
+          python installer/check-release-tag.py $env:GITHUB_REF_NAME
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Cache prepared Minecraft ${{ env.MINECRAFT_VERSION }} asset pack
         uses: actions/cache@v6
@@ -141,6 +149,12 @@ jobs:
           if ($msiPe -match '(?im)^\s*(?:vcruntime|msvcp|concrt|vcomp)\d+\w*\.dll\s*$') {
             throw "litematic_msi.dll must not depend on the Visual C++ Redistributable ($($Matches[0].Trim()))"
           }
+          # The MSI and install.ps1 detect only the base runtime, which older
+          # redistributables without vcruntime140_1.dll also satisfy.
+          foreach ($bin in 'target/release/litematic_shell.dll', 'target/release/litematic-preview.exe') {
+            $deps = & $dumpbin.FullName /dependents $bin | Out-String
+            if ($deps -match '(?im)^\s*vcruntime140_1\.dll\s*$') { throw "$bin must not import vcruntime140_1.dll" }
+          }
           cargo run --locked -p litematic-core --example fixtures -- fixtures
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo run --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
@@ -150,8 +164,9 @@ jobs:
       - name: Validate registration and stage package
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist, dist/docs, dist/installer | Out-Null
+          New-Item -ItemType Directory -Path dist, dist/docs, dist/installer, dist/third-party-notices | Out-Null
           Copy-Item target/release/litematic_shell.dll,target/release/litematic-preview.exe,README.md -Destination dist
+          Copy-Item installer/WixUI-LICENSE.txt -Destination dist/third-party-notices
           Copy-Item target/msi-helper/release/litematic_msi.dll -Destination dist/installer
           Copy-Item scripts -Destination dist -Recurse
           Copy-Item docs/airship-fast.png,docs/airship-detailed.png,docs/performance.md,docs/benchmark-cpu.csv,docs/benchmark-vulkan.csv -Destination dist/docs
@@ -182,6 +197,21 @@ jobs:
           ./dist/scripts/uninstall.ps1
           if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$previewKey",'','') -ne 'PriorPreview') { throw 'Lost existing preview registration' }
           if ([Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$thumbKey",'','') -ne 'LaterThumbnail') { throw 'Overwrote newer thumbnail registration' }
+
+          # A portable copy in another folder must leave the active registration alone.
+          ./dist/scripts/install.ps1
+          $journal = Join-Path $env:LOCALAPPDATA 'LitematicPreview\registration-v1.json'
+          $serverKey = 'HKEY_CURRENT_USER\Software\Classes\CLSID\{42F71B69-0D5E-48DE-95A4-35EAF6068402}\InprocServer32'
+          $ownDll = (Get-Item dist/litematic_shell.dll).FullName
+          $otherCopy = Join-Path $env:RUNNER_TEMP 'other-copy'
+          if (Test-Path -LiteralPath $otherCopy) { Remove-Item -LiteralPath $otherCopy -Recurse -Force }
+          New-Item -ItemType Directory -Path $otherCopy -Force | Out-Null
+          Copy-Item dist/scripts -Destination $otherCopy -Recurse -Force
+          & (Join-Path $otherCopy 'scripts/uninstall.ps1')
+          if (-not (Test-Path -LiteralPath $journal)) { throw 'Another copy removed the registration journal' }
+          if ([Microsoft.Win32.Registry]::GetValue($serverKey,'','') -ne $ownDll) { throw 'Another copy removed the active registration' }
+          ./dist/scripts/uninstall.ps1
+          if (Test-Path -LiteralPath $journal) { throw 'The owning copy did not uninstall' }
       - name: Exercise registered handlers as a standard user
         timeout-minutes: 6
         shell: pwsh
@@ -256,6 +286,8 @@ jobs:
       - name: Build and check MSI
         run: |
           installer/build-msi.sh stage "out/$MSI_ASSET"
+          msiinfo export "out/$MSI_ASSET" Upgrade | grep -F 'WIX_SAME_VERSION_UPGRADE_DETECTED'
+          msiinfo export "out/$MSI_ASSET" File | grep -F 'WixUI-LICENSE.txt'
           msiinfo export "out/$MSI_ASSET" RegLocator | grep -F 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64'
           msiinfo export "out/$MSI_ASSET" LaunchCondition | grep -F 'VCRUNTIME_X64_INSTALLED = "#1"'
           msiinfo export "out/$MSI_ASSET" InstallUISequence | grep -F 'VcRuntimeDlg'
