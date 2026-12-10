@@ -634,7 +634,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "litematic-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "cesu8",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "litematic-engine"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "litematic-msi"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "litematic-preview"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "litematic-engine",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "litematic-render"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "litematic-shell"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "litematic-engine",
  "windows 0.62.2",
