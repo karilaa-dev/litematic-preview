@@ -21,7 +21,7 @@ use std::{
 
 pub const MAX_SIDE: u32 = 2048;
 pub const MAX_INPUT: usize = litematic_core::MAX_COMPRESSED_BYTES;
-const RENDER_VERSION: &str = concat!("isometric-8/", env!("CARGO_PKG_VERSION"));
+const RENDER_VERSION: &str = concat!("isometric-9/", env!("CARGO_PKG_VERSION"));
 
 /// Where `prepare-assets` writes the override pack by default.
 pub fn asset_path() -> PathBuf {

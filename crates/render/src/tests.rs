@@ -770,6 +770,7 @@ fn adjacent_water_and_glass_cull_internal_faces_and_fused_orbit_matches_software
     }
 }
 
+#[cfg(feature = "prepare-assets")]
 #[test]
 fn fast_thumbnails_flatten_dense_cutout_cubes_but_keep_sprite_silhouettes() {
     // Like 26.4 icicle bases: a mostly opaque cutout sprite must not turn into a
@@ -832,50 +833,309 @@ fn fast_thumbnails_flatten_dense_cutout_cubes_but_keep_sprite_silhouettes() {
     let is_flat = |v: &crate::mesh::Vertex| {
         (v.uv[0] - flat_uv[0]).abs() < 1e-6 && (v.uv[1] - flat_uv[1]).abs() < 1e-6
     };
-    let hedge = r
+    let span_17 = |name: &str| {
+        let mut scene = line(&[name]);
+        let r = &mut scene.regions[0];
+        r.size = [17, 1, 1];
+        r.raw_size = [17, 1, 1];
+        let mut blocks = vec![0u8; 17];
+        blocks[0] = 1;
+        blocks[16] = 1;
+        r.blocks = Blocks::U8(blocks);
+        scene
+    };
+    // Builds <= 16x16x16 keep full Minecraft textures even in Fast thumbnails.
+    let small_hedge = r
         .mesh(&line(&["demo:hedge"]), Quality::Fast, &cancel)
+        .unwrap();
+    assert!(!small_hedge.vertices.is_empty() && !small_hedge.vertices.iter().any(is_flat));
+
+    // Larger builds (> 16 on any axis) switch to flat-color thumbnails, flattening
+    // dense cutout cubes while preserving sprite silhouettes.
+    let hedge = r
+        .mesh(&span_17("demo:hedge"), Quality::Fast, &cancel)
         .unwrap();
     assert!(!hedge.vertices.is_empty() && hedge.vertices.iter().all(is_flat));
     let spike = r
-        .mesh(&line(&["demo:spike"]), Quality::Fast, &cancel)
+        .mesh(&span_17("demo:spike"), Quality::Fast, &cancel)
         .unwrap();
     assert!(!spike.vertices.is_empty() && !spike.vertices.iter().any(is_flat));
 }
 
+#[cfg(feature = "prepare-assets")]
 #[test]
-fn fast_thumbnails_flatten_solid_textures_while_detailed_and_orbit_keep_uvs() {
-    let assets = Assets::default_pack().unwrap();
+fn fast_thumbnails_use_full_textures_up_to_16x16x16_and_flatten_larger_builds() {
+    let tile = png_bytes(16, 16, [120, 120, 120, 255]);
+    let json = |s: &str| s.as_bytes().to_vec();
+    let (_dir, assets) = prepare_zip(&[
+        (
+            "minecraft/blockstates/cobblestone.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/cobblestone"}}}"#),
+        ),
+        (
+            "minecraft/models/block/cobblestone.json",
+            json(
+                r##"{"textures":{"all":"minecraft:block/cobblestone"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#all"},"south":{"texture":"#all"},"east":{"texture":"#all"},"west":{"texture":"#all"},"up":{"texture":"#all"},"down":{"texture":"#all"}}}]}"##,
+            ),
+        ),
+        ("minecraft/textures/block/cobblestone.png", tile),
+    ]);
+    let r = cpu(assets.unwrap());
+    let cancel = AtomicBool::new(false);
+    let flat_uv = r.assets.uv(0, [8.0, 8.0]);
+    let is_flat = |v: &crate::mesh::Vertex| {
+        (v.uv[0] - flat_uv[0]).abs() < 1e-6 && (v.uv[1] - flat_uv[1]).abs() < 1e-6
+    };
+    let box_scene = |dims: [u32; 3]| {
+        let mut scene = line(&["minecraft:cobblestone"]);
+        let reg = &mut scene.regions[0];
+        reg.size = dims;
+        reg.raw_size = dims;
+        let len = (dims[0] * dims[1] * dims[2]) as usize;
+        let mut blocks = vec![0u8; len];
+        blocks[0] = 1;
+        blocks[len - 1] = 1;
+        reg.blocks = Blocks::U8(blocks);
+        scene
+    };
+
+    // Up to and including 16x16x16 keeps full textures in Fast thumbnails.
+    for dims in [[1, 1, 1], [16, 16, 16]] {
+        let fast = r.mesh(&box_scene(dims), Quality::Fast, &cancel).unwrap();
+        assert!(
+            fast.vertices.iter().any(|v| !is_flat(v)),
+            "expected full textures for {dims:?}"
+        );
+    }
+
+    // Any axis exceeding 16 switches Fast thumbnails to flat average color,
+    // while Detailed and Orbit preserve full tile UVs.
+    for dims in [[17, 1, 1], [1, 17, 1], [1, 1, 17]] {
+        let scene = box_scene(dims);
+        let fast = r.mesh(&scene, Quality::Fast, &cancel).unwrap();
+        assert!(
+            fast.vertices.iter().all(is_flat),
+            "expected flat shading for {dims:?}"
+        );
+        let detailed = r.mesh(&scene, Quality::Detailed, &cancel).unwrap();
+        assert!(detailed.vertices.iter().any(|v| !is_flat(v)));
+        let orbit = r.orbit_mesh(&scene, &cancel).unwrap();
+        assert!(orbit.mesh.vertices.iter().any(|v| !is_flat(v)));
+    }
+}
+
+#[cfg(feature = "prepare-assets")]
+#[test]
+fn legacy_block_aliases_wall_properties_and_leaf_tints_resolve_modern_assets() {
+    let tile = png_bytes(16, 16, [200, 200, 200, 255]);
+    let json = |s: &str| s.as_bytes().to_vec();
+    let (_dir, assets) = prepare_zip(&[
+        (
+            "minecraft/blockstates/short_grass.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/short_grass"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/dirt_path.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/dirt_path"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/iron_chain.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/iron_chain"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/diorite_wall.json",
+            json(
+                r#"{"multipart":[{"when":{"up":"true"},"apply":{"model":"minecraft:block/wall_post"}},{"when":{"east":"low"},"apply":{"model":"minecraft:block/wall_side","y":90}},{"when":{"south":"low"},"apply":{"model":"minecraft:block/wall_side","y":180}}]}"#,
+            ),
+        ),
+        (
+            "minecraft/blockstates/cherry_leaves.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/cherry_leaves"}}}"#),
+        ),
+        (
+            "minecraft/models/block/short_grass.json",
+            json(
+                r##"{"textures":{"cross":"minecraft:block/short_grass"},"elements":[{"from":[0.8,0,8],"to":[15.2,16,8],"rotation":{"origin":[8,8,8],"axis":"y","angle":45,"rescale":true},"faces":{"north":{"texture":"#cross","tintindex":0},"south":{"texture":"#cross","tintindex":0}}}]}"##,
+            ),
+        ),
+        (
+            "minecraft/models/block/dirt_path.json",
+            json(
+                r##"{"textures":{"all":"minecraft:block/dirt_path_top"},"elements":[{"from":[0,0,0],"to":[16,15,16],"faces":{"up":{"texture":"#all"}}}]}"##,
+            ),
+        ),
+        (
+            "minecraft/models/block/iron_chain.json",
+            json(
+                r##"{"textures":{"all":"minecraft:block/iron_chain"},"elements":[{"from":[6,0,6],"to":[10,16,10],"faces":{"south":{"texture":"#all"}}}]}"##,
+            ),
+        ),
+        (
+            "minecraft/models/block/wall_post.json",
+            json(
+                r##"{"textures":{"all":"minecraft:block/diorite"},"elements":[{"from":[4,0,4],"to":[12,16,12],"faces":{"up":{"texture":"#all"}}}]}"##,
+            ),
+        ),
+        (
+            "minecraft/models/block/wall_side.json",
+            json(
+                r##"{"textures":{"all":"minecraft:block/diorite"},"elements":[{"from":[5,0,0],"to":[11,14,8],"faces":{"up":{"texture":"#all"}}}]}"##,
+            ),
+        ),
+        (
+            "minecraft/models/block/cherry_leaves.json",
+            json(
+                r##"{"textures":{"all":"minecraft:block/cherry_leaves"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all","tintindex":0}}}]}"##,
+            ),
+        ),
+        ("minecraft/textures/block/short_grass.png", tile.clone()),
+        ("minecraft/textures/block/dirt_path_top.png", tile.clone()),
+        ("minecraft/textures/block/iron_chain.png", tile.clone()),
+        ("minecraft/textures/block/diorite.png", tile.clone()),
+        ("minecraft/textures/block/cherry_leaves.png", tile),
+    ]);
+    let assets = assets.unwrap();
+
+    // Legacy `minecraft:grass` resolves to `short_grass` with grass tint and non-opaque cross shape.
+    let grass = assets.model(&state("minecraft:grass"));
+    assert!(!grass.opaque_cube && !grass.full_cube);
+    assert_eq!(grass.faces.len(), 2);
+    assert_eq!(
+        Some(grass.faces[0].tile),
+        assets.tile_id("minecraft:block/short_grass")
+    );
+    assert!(grass.faces[0].color[1] > grass.faces[0].color[0]);
+
+    // Legacy `grass_path` -> `dirt_path`, `chain` -> `iron_chain`.
+    let path = assets.model(&state("minecraft:grass_path"));
+    assert_eq!(
+        Some(path.faces[0].tile),
+        assets.tile_id("minecraft:block/dirt_path_top")
+    );
+    let chain = assets.model(&state("minecraft:chain"));
+    assert_eq!(
+        Some(chain.faces[0].tile),
+        assets.tile_id("minecraft:block/iron_chain")
+    );
+
+    // 1.13-1.15 boolean wall properties match modern `low`/`none` multipart rules.
+    let mut old_wall = state("minecraft:diorite_wall");
+    for (k, v) in [
+        ("up", "true"),
+        ("east", "true"),
+        ("south", "true"),
+        ("north", "false"),
+        ("west", "false"),
+    ] {
+        old_wall.properties.insert(k.into(), v.into());
+    }
+    let wall = assets.model(&old_wall);
+    assert_eq!(wall.faces.len(), 3, "post + east side + south side");
+
+    // Cherry leaves are pre-colored pink and must not receive green biome tint.
+    let cherry = assets.model(&state("minecraft:cherry_leaves"));
+    assert_eq!(cherry.faces[0].color, [255; 4]);
+}
+
+#[cfg(feature = "prepare-assets")]
+#[test]
+fn elementless_chests_banners_and_water_use_real_textures_and_shapes() {
+    let json = |s: &str| s.as_bytes().to_vec();
+    let solid = |rgba| png_bytes(16, 16, rgba);
+    let chest_sheet = png_bytes(64, 64, [180, 120, 40, 255]);
+    let water_tex = png_bytes(16, 32, [200, 200, 200, 180]);
+    let (_dir, assets) = prepare_zip(&[
+        (
+            "minecraft/blockstates/chest.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/chest"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/cyan_wall_banner.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/banner"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/water.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/water"}}}"#),
+        ),
+        (
+            "minecraft/blockstates/kelp.json",
+            json(r#"{"variants":{"":{"model":"minecraft:block/kelp"}}}"#),
+        ),
+        (
+            "minecraft/models/block/chest.json",
+            json(r#"{"textures":{"particle":"minecraft:block/oak_planks"}}"#),
+        ),
+        (
+            "minecraft/models/block/banner.json",
+            json(r#"{"textures":{"particle":"minecraft:block/oak_planks"}}"#),
+        ),
+        (
+            "minecraft/models/block/water.json",
+            json(r#"{"textures":{"particle":"minecraft:block/water_still"}}"#),
+        ),
+        (
+            "minecraft/models/block/kelp.json",
+            json(
+                r##"{"textures":{"cross":"minecraft:block/kelp"},"elements":[{"from":[0.8,0,8],"to":[15.2,16,8],"faces":{"south":{"texture":"#cross"}}}]}"##,
+            ),
+        ),
+        ("minecraft/textures/entity/chest/normal.png", chest_sheet),
+        (
+            "minecraft/textures/block/cyan_wool.png",
+            solid([50, 140, 150, 255]),
+        ),
+        (
+            "minecraft/textures/block/oak_planks.png",
+            solid([160, 130, 80, 255]),
+        ),
+        ("minecraft/textures/block/water_still.png", water_tex),
+        (
+            "minecraft/textures/block/kelp.png",
+            solid([40, 120, 40, 255]),
+        ),
+    ]);
+    let assets = assets.unwrap();
+
+    let mut chest_state = state("minecraft:chest");
+    chest_state
+        .properties
+        .insert("facing".into(), "west".into());
+    chest_state
+        .properties
+        .insert("type".into(), "single".into());
+    let chest = assets.model(&chest_state);
+    assert!(!chest.full_cube && !chest.opaque_cube);
+    assert!(chest.faces.iter().all(|f| f.tile != 0));
+    assert!(assets
+        .tile_id("minecraft:entity/chest/normal_front")
+        .is_some());
+
+    let mut banner_state = state("minecraft:cyan_wall_banner");
+    banner_state
+        .properties
+        .insert("facing".into(), "east".into());
+    let banner = assets.model(&banner_state);
+    assert!(!banner.full_cube && !banner.within_unit_cube);
+    assert!(banner
+        .faces
+        .iter()
+        .any(|f| Some(f.tile) == assets.tile_id("minecraft:block/cyan_wool")));
+
+    let water = assets.model(&state("minecraft:water"));
+    assert!(water.full_cube && !water.opaque_cube);
+    assert_eq!(
+        Some(water.faces[0].tile),
+        assets.tile_id("minecraft:block/water_still")
+    );
+    assert!(water.faces[0].force_translucent);
+
+    // Adjacent water + kelp shares no internal water wall, while kelp still gets a seamless top surface.
     let r = cpu(assets);
     let cancel = AtomicBool::new(false);
-    let scene = line(&["minecraft:cobblestone"]);
-    let fast = r.mesh(&scene, Quality::Fast, &cancel).unwrap();
-    let detailed = r.mesh(&scene, Quality::Detailed, &cancel).unwrap();
-    let orbit = r.orbit_mesh(&scene, &cancel).unwrap();
-
-    // Every vertex in a Fast flat-color thumbnail of cobblestone samples tile 0's center.
-    let flat_uv = r.assets.uv(0, [8.0, 8.0]);
-    assert!(fast
-        .vertices
-        .iter()
-        .all(|v| (v.uv[0] - flat_uv[0]).abs() < 1e-6 && (v.uv[1] - flat_uv[1]).abs() < 1e-6));
-
-    // When a real texture pack is embedded, Detailed and Orbit preserve full tile UVs.
-    #[cfg(litematic_embedded_assets)]
-    {
-        assert!(detailed
-            .vertices
-            .iter()
-            .any(|v| (v.uv[0] - flat_uv[0]).abs() > 1e-4 || (v.uv[1] - flat_uv[1]).abs() > 1e-4));
-        assert!(orbit
-            .mesh
-            .vertices
-            .iter()
-            .any(|v| (v.uv[0] - flat_uv[0]).abs() > 1e-4 || (v.uv[1] - flat_uv[1]).abs() > 1e-4));
-    }
-    #[cfg(not(litematic_embedded_assets))]
-    {
-        let _ = (detailed, orbit);
-    }
+    let scene = line(&["minecraft:water", "minecraft:kelp"]);
+    let mesh = r.orbit_mesh(&scene, &cancel).unwrap();
+    // Water has 5 exposed faces (culled against kelp); kelp has 1 cross face + 5 outer water-shell faces.
+    assert_eq!(mesh.mesh.indices.len() / 6, 11);
 }
 
 #[cfg(feature = "prepare-assets")]

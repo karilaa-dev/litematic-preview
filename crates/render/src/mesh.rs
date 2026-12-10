@@ -168,11 +168,29 @@ fn normal_bucket(n: Vec3) -> u8 {
     }
 }
 
-fn prepare_model(model: &Model, assets: &Assets, mode: MeshMode) -> PreparedModel {
+/// Thumbnails up to 16×16×16 blocks use full Minecraft textures; larger ones
+/// switch to flat average-color shading so icons stay clean and legible.
+const TEXTURED_THUMBNAIL_MAX_EXTENT: i64 = 16;
+
+fn use_flat_thumbnail(mode: MeshMode, min: I64Vec3, max: I64Vec3) -> bool {
+    if mode != MeshMode::Isometric(Quality::Fast) {
+        return false;
+    }
+    let span = max - min;
+    span.x > TEXTURED_THUMBNAIL_MAX_EXTENT
+        || span.y > TEXTURED_THUMBNAIL_MAX_EXTENT
+        || span.z > TEXTURED_THUMBNAIL_MAX_EXTENT
+}
+
+fn prepare_model(
+    model: &Model,
+    assets: &Assets,
+    mode: MeshMode,
+    flat_thumbnail: bool,
+) -> PreparedModel {
     let mut faces = Vec::with_capacity(model.faces.len().min(6));
     let mut all_cull_pos = true;
     let mut all_cull_axis = true;
-    let flat_thumbnail = mode == MeshMode::Isometric(Quality::Fast);
     let flat_uv = [assets.uv(0, [8.0, 8.0]); 4];
     for face in &model.faces {
         if mode != MeshMode::Orbit && face.normal.dot(EYE) <= 0.0001 {
@@ -300,6 +318,7 @@ fn self_culls(spec: &litematic_core::BlockState, m: &Model) -> bool {
     matches!(
         name,
         "water"
+            | "bubble_column"
             | "glass"
             | "tinted_glass"
             | "ice"
@@ -311,10 +330,26 @@ fn self_culls(spec: &litematic_core::BlockState, m: &Model) -> bool {
     ) || name.ends_with("_stained_glass")
 }
 
+/// Blocks whose space is occupied by water in vanilla, so adjacent water blocks
+/// do not emit internal liquid faces around them.
+fn is_water_filled(spec: &litematic_core::BlockState) -> bool {
+    let name = spec.name.rsplit(':').next().unwrap_or(&spec.name);
+    matches!(
+        name,
+        "water" | "bubble_column" | "seagrass" | "tall_seagrass" | "kelp" | "kelp_plant"
+    ) || spec
+        .properties
+        .get("waterlogged")
+        .is_some_and(|v| v == "true")
+}
+
 struct ResolvedPalette {
     models: Vec<Option<PreparedModel>>,
     opaque: Vec<bool>,
     cull_group: Vec<u32>,
+    is_water: Vec<bool>,
+    water_filled: Vec<bool>,
+    water_shell: Option<PreparedModel>,
 }
 
 fn resolve_palette(
@@ -322,12 +357,16 @@ fn resolve_palette(
     assets: &Assets,
     used_order: &[u32],
     mode: MeshMode,
+    flat_thumbnail: bool,
     cancel: &AtomicBool,
 ) -> Result<ResolvedPalette> {
     let n = scene.palette.len();
     let mut models: Vec<Option<PreparedModel>> = (0..n).map(|_| None).collect();
     let mut opaque = vec![false; n];
     let mut cull_group = vec![0u32; n];
+    let mut is_water = vec![false; n];
+    let mut water_filled = vec![false; n];
+    let mut need_water_shell = false;
     let mut groups: HashMap<&str, u32> = HashMap::new();
     let mut model_quads = 0usize;
     for &id in used_order {
@@ -347,16 +386,31 @@ fn resolve_palette(
         };
         model_quads += m.faces.len();
         opaque[idx] = m.opaque_cube;
+        let short = spec.name.rsplit(':').next().unwrap_or(&spec.name);
+        is_water[idx] = matches!(short, "water" | "bubble_column");
+        water_filled[idx] = is_water_filled(spec);
+        need_water_shell |= water_filled[idx] && !is_water[idx];
         if self_culls(spec, &m) {
             let next = groups.len() as u32 + 1;
             cull_group[idx] = *groups.entry(spec.name.as_str()).or_insert(next);
         }
-        models[idx] = Some(prepare_model(&m, assets, mode));
+        models[idx] = Some(prepare_model(&m, assets, mode, flat_thumbnail));
     }
+    let water_shell = need_water_shell.then(|| {
+        let water_state = litematic_core::BlockState {
+            name: "minecraft:water".into(),
+            properties: std::collections::BTreeMap::new(),
+        };
+        let m = assets.model(&water_state);
+        prepare_model(&m, assets, mode, flat_thumbnail)
+    });
     Ok(ResolvedPalette {
         models,
         opaque,
         cull_group,
+        is_water,
+        water_filled,
+        water_shell,
     })
 }
 
@@ -542,7 +596,8 @@ fn build_single_region(
         ) * base_scale)
         .min(r_max);
 
-    let resolved = resolve_palette(scene, assets, &scan.used_order, mode, cancel)?;
+    let flat = use_flat_thumbnail(mode, min, max);
+    let resolved = resolve_palette(scene, assets, &scan.used_order, mode, flat, cancel)?;
     let sx = r.size[0] as usize;
     let plane = sx * r.size[2] as usize;
     let direct_dims = [
@@ -1094,6 +1149,9 @@ fn mesh_dense_grid(
     let palette = &resolved.models;
     let opaque_cube = &resolved.opaque;
     let cull_group = &resolved.cull_group;
+    let is_water = &resolved.is_water;
+    let water_filled = &resolved.water_filled;
+    let water_shell = resolved.water_shell.as_ref();
     let [x0, y0, z0] = view.offset;
     let [gx, gy, gz] = view.dims;
     let span = (view.max - view.min).as_dvec3();
@@ -1180,8 +1238,12 @@ fn mesh_dense_grid(
                     continue;
                 }
                 let my_group = cull_group[state];
-                let culls =
-                    |nb: usize| opaque_cube[nb] || (my_group != 0 && cull_group[nb] == my_group);
+                let my_water = is_water[state];
+                let culls = |nb: usize| {
+                    opaque_cube[nb]
+                        || (my_group != 0 && cull_group[nb] == my_group)
+                        || (my_water && water_filled[nb])
+                };
 
                 let occ_xp = lx + 1 < gx && culls(view.grid.get(idx + 1));
                 let occ_yp = has_yp && culls(view.grid.get(idx + view.full_plane));
@@ -1219,6 +1281,25 @@ fn mesh_dense_grid(
                             return Ok(None);
                         }
                     }
+                    if water_filled[state] && !my_water {
+                        if let Some(ws) = water_shell {
+                            let wc = |nb: usize| opaque_cube[nb] || water_filled[nb];
+                            for face in &ws.faces {
+                                let culled = match face.cull_dir {
+                                    CULL_PX => lx + 1 < gx && wc(view.grid.get(idx + 1)),
+                                    CULL_PY => has_yp && wc(view.grid.get(idx + view.full_plane)),
+                                    CULL_PZ => has_zp && wc(view.grid.get(idx + view.full_sx)),
+                                    CULL_NX => lx > 0 && wc(view.grid.get(idx - 1)),
+                                    CULL_NY => has_yn && wc(view.grid.get(idx - view.full_plane)),
+                                    CULL_NZ => has_zn && wc(view.grid.get(idx - view.full_sx)),
+                                    _ => false,
+                                };
+                                if !culled && !out.push_world_face(face, origin, scale, has_above) {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
                 } else {
                     let wx_lo = view.origin.x + lx as i64 * view.stride;
                     let orig_x = wx_lo.max(view.min.x);
@@ -1227,7 +1308,12 @@ fn mesh_dense_grid(
                     if occlusion && pm.opaque_cube && full_cell {
                         blocked[occ_row + lx] = true;
                     }
-                    if pm.all_cull_pos && occ_xp && occ_yp && occ_zp {
+                    if pm.all_cull_pos
+                        && occ_xp
+                        && occ_yp
+                        && occ_zp
+                        && !(water_filled[state] && !my_water)
+                    {
                         continue;
                     }
                     let has_above = detailed && has_yp && view.grid.get(idx + view.full_plane) != 0;
@@ -1267,6 +1353,45 @@ fn mesh_dense_grid(
                         };
                         if !ok {
                             return Ok(None);
+                        }
+                    }
+                    if water_filled[state] && !my_water {
+                        if let Some(ws) = water_shell {
+                            let wc = |nb: usize| opaque_cube[nb] || water_filled[nb];
+                            for face in &ws.faces {
+                                let culled = match face.cull_dir {
+                                    CULL_PX => lx + 1 < gx && wc(view.grid.get(idx + 1)),
+                                    CULL_PY => has_yp && wc(view.grid.get(idx + view.full_plane)),
+                                    CULL_PZ => has_zp && wc(view.grid.get(idx + view.full_sx)),
+                                    CULL_NX => lx > 0 && wc(view.grid.get(idx - 1)),
+                                    CULL_NY => has_yn && wc(view.grid.get(idx - view.full_plane)),
+                                    CULL_NZ => has_zn && wc(view.grid.get(idx - view.full_sx)),
+                                    _ => false,
+                                };
+                                if culled {
+                                    continue;
+                                }
+                                let ok = if full_cell {
+                                    out.push_face_full(
+                                        face,
+                                        [base_sx, base_sy, base_eye],
+                                        stride_f,
+                                        inv_depth_span,
+                                        has_above,
+                                    )
+                                } else {
+                                    out.push_face_scaled(
+                                        face,
+                                        DVec3::new(bx, by, bz),
+                                        DVec3::new(scale_x as f64, scale_y as f64, scale_z as f64),
+                                        inv_depth_span,
+                                        has_above,
+                                    )
+                                };
+                                if !ok {
+                                    return Ok(None);
+                                }
+                            }
                         }
                     }
                 }
@@ -1501,7 +1626,8 @@ fn build_multi_dense(
             record_state(u32::from(s), &mut seen, &mut used_order);
         }
     }
-    let resolved = resolve_palette(scene, assets, &used_order, mode, cancel)?;
+    let flat = use_flat_thumbnail(mode, min, max);
+    let resolved = resolve_palette(scene, assets, &used_order, mode, flat, cancel)?;
     mesh_dense_grid(
         &DenseGridView {
             grid: DenseGrid::U16(&grid),
@@ -1580,10 +1706,14 @@ fn build_multi_sparse(
     for &(_, s) in &keys {
         record_state(s, &mut seen, &mut used_order);
     }
-    let resolved = resolve_palette(scene, assets, &used_order, mode, cancel)?;
+    let flat = use_flat_thumbnail(mode, min, max);
+    let resolved = resolve_palette(scene, assets, &used_order, mode, flat, cancel)?;
     let palette = &resolved.models;
     let opaque_cube = &resolved.opaque;
     let cull_group = &resolved.cull_group;
+    let is_water = &resolved.is_water;
+    let water_filled = &resolved.water_filled;
+    let water_shell = resolved.water_shell.as_ref();
 
     let span = (max - min).as_dvec3();
     let center = min.as_dvec3() + span * 0.5;
@@ -1604,13 +1734,16 @@ fn build_multi_sparse(
         let base_local = origin.as_dvec3() - center;
         let has_above = detailed && cells.contains_key(&(cell + I64Vec3::Y));
         let my_group = cull_group[state as usize];
+        let my_water = is_water[state as usize];
 
         for face in &pm.faces {
             if face.cull_dir != CULL_NONE {
                 let neighbour = cell + I64Vec3::from_array(face.cull_vec.map(i64::from));
                 if let Some(&(id, _)) = cells.get(&neighbour) {
-                    if opaque_cube[id as usize]
-                        || (my_group != 0 && cull_group[id as usize] == my_group)
+                    let nb = id as usize;
+                    if opaque_cube[nb]
+                        || (my_group != 0 && cull_group[nb] == my_group)
+                        || (my_water && water_filled[nb])
                     {
                         continue;
                     }
@@ -1623,6 +1756,29 @@ fn build_multi_sparse(
             };
             if !emitted {
                 return Ok(None);
+            }
+        }
+        if water_filled[state as usize] && !my_water {
+            if let Some(ws) = water_shell {
+                for face in &ws.faces {
+                    if face.cull_dir != CULL_NONE {
+                        let neighbour = cell + I64Vec3::from_array(face.cull_vec.map(i64::from));
+                        if let Some(&(id, _)) = cells.get(&neighbour) {
+                            let nb = id as usize;
+                            if opaque_cube[nb] || water_filled[nb] {
+                                continue;
+                            }
+                        }
+                    }
+                    let emitted = if mode == MeshMode::Orbit {
+                        out.push_world_face(face, base_local, scale, has_above)
+                    } else {
+                        out.push_face_scaled(face, base_local, scale, inv_depth_span, has_above)
+                    };
+                    if !emitted {
+                        return Ok(None);
+                    }
+                }
             }
         }
     }

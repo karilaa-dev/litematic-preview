@@ -913,7 +913,7 @@ mod import {
         true
     }
 
-    fn decode_png_tile(buf: &[u8], key: &str) -> Result<([u8; TILE * TILE * 4], u8)> {
+    fn decode_png_rgba(buf: &[u8], key: &str) -> Result<(usize, usize, Vec<u8>)> {
         let mut decoder = png::Decoder::new(Cursor::new(buf));
         decoder.set_limits(png::Limits { bytes: 32 << 20 });
         decoder.set_transformations(
@@ -937,37 +937,124 @@ mod import {
             png::ColorType::GrayscaleAlpha => 2usize,
             other => bail!("unsupported PNG color type {other:?}"),
         };
-        let fw = w as usize;
-        let fh = h.min(w) as usize;
-        let mut tile = [0u8; TILE * TILE * 4];
-        let mut alpha = Alpha::Solid as u8;
-        for y in 0..TILE {
-            let sy = (y * fh / TILE).min(fh - 1);
-            let row = &raw[sy * stride..];
-            for x in 0..TILE {
-                let sx = (x * fw / TILE).min(fw - 1);
-                let dst = (y * TILE + x) * 4;
-                let px = if bpp == 4 {
-                    [
-                        row[sx * 4],
-                        row[sx * 4 + 1],
-                        row[sx * 4 + 2],
-                        row[sx * 4 + 3],
-                    ]
+        let (fw, fh) = (w as usize, h as usize);
+        let mut rgba = vec![0u8; fw * fh * 4];
+        for y in 0..fh {
+            let row = &raw[y * stride..];
+            for x in 0..fw {
+                let dst = (y * fw + x) * 4;
+                if bpp == 4 {
+                    rgba[dst..dst + 4].copy_from_slice(&row[x * 4..x * 4 + 4]);
                 } else {
-                    let l = row[sx * 2];
-                    [l, l, l, row[sx * 2 + 1]]
-                };
-                tile[dst..dst + 4].copy_from_slice(&px);
-                let av = px[3];
-                if av != 0 && av != 255 {
-                    alpha = Alpha::Blend as u8;
-                } else if av == 0 && alpha == Alpha::Solid as u8 {
-                    alpha = Alpha::Cutout as u8;
+                    let l = row[x * 2];
+                    rgba[dst..dst + 4].copy_from_slice(&[l, l, l, row[x * 2 + 1]]);
                 }
             }
         }
+        Ok((fw, fh, rgba))
+    }
+
+    fn tile_alpha(tile: &[u8; TILE * TILE * 4]) -> u8 {
+        let mut alpha = Alpha::Solid as u8;
+        for px in tile.as_chunks::<4>().0 {
+            let av = px[3];
+            if av != 0 && av != 255 {
+                return Alpha::Blend as u8;
+            } else if av == 0 {
+                alpha = Alpha::Cutout as u8;
+            }
+        }
+        alpha
+    }
+
+    fn decode_png_tile(buf: &[u8], key: &str) -> Result<([u8; TILE * TILE * 4], u8)> {
+        let (fw, h, rgba) = decode_png_rgba(buf, key)?;
+        let fh = h.min(fw);
+        let mut tile = [0u8; TILE * TILE * 4];
+        for y in 0..TILE {
+            let sy = (y * fh / TILE).min(fh - 1);
+            for x in 0..TILE {
+                let sx = (x * fw / TILE).min(fw - 1);
+                let src = (sy * fw + sx) * 4;
+                let dst = (y * TILE + x) * 4;
+                tile[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+            }
+        }
+        let alpha = tile_alpha(&tile);
         Ok((tile, alpha))
+    }
+
+    /// Extract 16×16 top, side, front, and latch tiles from a Minecraft 64×64
+    /// (or proportionally scaled) chest entity texture sheet.
+    fn decode_chest_tiles(
+        buf: &[u8],
+        kind: &str,
+    ) -> Result<[(&'static str, [u8; TILE * TILE * 4], u8); 4]> {
+        let key = format!("minecraft:entity/chest/{kind}");
+        let (w, h, rgba) = decode_png_rgba(buf, &key)?;
+        ensure!(w >= 64 && h >= 64, "chest texture {key} smaller than 64x64");
+        let sample = |u64: usize, v64: usize| -> [u8; 4] {
+            let sx = ((u64 * w + w / 2) / 64).min(w - 1);
+            let sy = ((v64 * h + h / 2) / 64).min(h - 1);
+            let off = (sy * w + sx) * 4;
+            [rgba[off], rgba[off + 1], rgba[off + 2], 255]
+        };
+        // Lid top occupies (28..42, 0..14); place in [1..15, 1..15] with clamped border.
+        let mut top = [0u8; TILE * TILE * 4];
+        for y in 0..TILE {
+            let v = y.saturating_sub(1).min(13);
+            for x in 0..TILE {
+                let u = x.saturating_sub(1).min(13);
+                let dst = (y * TILE + x) * 4;
+                top[dst..dst + 4].copy_from_slice(&sample(28 + u, v));
+            }
+        }
+        // Chest sides/front are stored vertically flipped in the 1.15+ sheet:
+        // lid rows y=18..=14 (5 px) stacked above base rows y=41..=33 (9 px) -> 14 px tall.
+        let build_face = |col_x: usize| -> [u8; TILE * TILE * 4] {
+            let mut tile = [0u8; TILE * TILE * 4];
+            for y in 0..TILE {
+                let row = y.saturating_sub(2).min(13);
+                let v = if row < 5 { 18 - row } else { 41 - (row - 5) };
+                for x in 0..TILE {
+                    let u = x.saturating_sub(1).min(13);
+                    let dst = (y * TILE + x) * 4;
+                    tile[dst..dst + 4].copy_from_slice(&sample(col_x + u, v));
+                }
+            }
+            tile
+        };
+        let side = build_face(0);
+        let front = build_face(42);
+        // Latch front is 2×4 at (1..3, 1..5), stored vertically flipped.
+        let mut latch = [0u8; TILE * TILE * 4];
+        for y in 0..TILE {
+            let v = 4 - (y * 4 / TILE).min(3);
+            for x in 0..TILE {
+                let u = 1 + (x * 2 / TILE).min(1);
+                let dst = (y * TILE + x) * 4;
+                latch[dst..dst + 4].copy_from_slice(&sample(u, v));
+            }
+        }
+        Ok([
+            ("top", top, Alpha::Solid as u8),
+            ("side", side, Alpha::Solid as u8),
+            ("front", front, Alpha::Solid as u8),
+            ("latch", latch, Alpha::Solid as u8),
+        ])
+    }
+
+    fn chest_sheet_kind(block_name: &str) -> Option<&'static str> {
+        match block_name {
+            "chest" => Some("normal"),
+            "trapped_chest" => Some("trapped"),
+            "ender_chest" => Some("ender"),
+            "copper_chest" | "waxed_copper_chest" => Some("copper"),
+            "exposed_copper_chest" | "waxed_exposed_copper_chest" => Some("copper_exposed"),
+            "weathered_copper_chest" | "waxed_weathered_copper_chest" => Some("copper_weathered"),
+            "oxidized_copper_chest" | "waxed_oxidized_copper_chest" => Some("copper_oxidized"),
+            _ => None,
+        }
     }
 
     /// Prepare a Minecraft Java client JAR or ZIP resource pack at its normal assets/ root.
@@ -1071,16 +1158,45 @@ mod import {
             }
         }
 
+        let mut chest_sheets = BTreeSet::new();
         for (state, models) in &roots {
             let mut has_elements = false;
             for root in models {
                 has_elements |= collect_face_textures(root, &docs, &mut textures);
             }
-            // Element-less models (chests, shulker boxes, conduits) are drawn
-            // by `fallback_model` with the block's own tile.
+            // Element-less models (fluids, chests, banners, shulker boxes,
+            // conduits, decorated pots, copper golem statues) are drawn by
+            // `model::special_model` or `fallback_model`.
             if !has_elements {
                 if let Some((ns, name)) = state.split_once(':') {
                     textures.insert(format!("{ns}:block/{name}"));
+                    if ns == "minecraft" {
+                        match name {
+                            "water" | "bubble_column" => {
+                                textures.insert("minecraft:block/water_still".into());
+                            }
+                            "lava" => {
+                                textures.insert("minecraft:block/lava_still".into());
+                            }
+                            "decorated_pot" => {
+                                textures.insert(
+                                    "minecraft:entity/decorated_pot/decorated_pot_side".into(),
+                                );
+                                textures.insert("minecraft:block/terracotta".into());
+                            }
+                            _ => {
+                                if let Some(kind) = chest_sheet_kind(name) {
+                                    chest_sheets.insert(kind);
+                                } else if let Some(color) = name
+                                    .strip_suffix("_wall_banner")
+                                    .or_else(|| name.strip_suffix("_banner"))
+                                {
+                                    textures.insert(format!("minecraft:block/{color}_wool"));
+                                    textures.insert("minecraft:block/oak_planks".into());
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1094,6 +1210,20 @@ mod import {
                 tile_pixels.push(tile);
                 alpha.push(tile_alpha);
                 tiles_map.insert(key, tile_id as u16);
+            }
+        }
+        for kind in chest_sheets {
+            let sheet_key = format!("minecraft:entity/chest/{kind}");
+            if let Some(buf) = resource(&mut zip, &sheet_key, "textures", "png", &mut total)? {
+                if let Ok(parts) = decode_chest_tiles(&buf, kind) {
+                    for (suffix, tile, tile_alpha) in parts {
+                        let tile_id = tile_pixels.len();
+                        ensure!(tile_id < MAX_TILES, "too many textures");
+                        tile_pixels.push(tile);
+                        alpha.push(tile_alpha);
+                        tiles_map.insert(format!("{sheet_key}_{suffix}"), tile_id as u16);
+                    }
+                }
             }
         }
         drop(zip);

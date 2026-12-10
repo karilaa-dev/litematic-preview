@@ -215,15 +215,42 @@ pub(crate) fn namespace(s: &str) -> String {
     }
 }
 
+fn legacy_block_alias(name: &str) -> Option<&'static str> {
+    match name {
+        "minecraft:grass" => Some("minecraft:short_grass"),
+        "minecraft:short_grass" => Some("minecraft:grass"),
+        "minecraft:grass_path" => Some("minecraft:dirt_path"),
+        "minecraft:dirt_path" => Some("minecraft:grass_path"),
+        "minecraft:chain" => Some("minecraft:iron_chain"),
+        "minecraft:iron_chain" => Some("minecraft:chain"),
+        "minecraft:sign" => Some("minecraft:oak_sign"),
+        "minecraft:wall_sign" => Some("minecraft:oak_wall_sign"),
+        _ => None,
+    }
+}
+
 fn matches_condition(obj: &BTreeMap<String, WhenValue>, state: &BlockState, level: u8) -> bool {
     if level > 16 {
         return false;
     }
+    let is_wall = state.name.ends_with("_wall");
     obj.iter().all(|(prop, val)| match (prop.as_str(), val) {
         ("OR", WhenValue::List(ops)) => ops.iter().any(|o| matches_condition(o, state, level + 1)),
         ("AND", WhenValue::List(ops)) => ops.iter().all(|o| matches_condition(o, state, level + 1)),
         ("OR" | "AND", _) => false,
         (_, WhenValue::Str(s)) => state.properties.get(prop).is_some_and(|actual| {
+            // Minecraft 1.13-1.15 walls used boolean "true"/"false" for side
+            // connections before 1.16 replaced them with "none"/"low"/"tall".
+            let actual = if is_wall && matches!(prop.as_str(), "north" | "south" | "east" | "west")
+            {
+                match actual.as_str() {
+                    "true" => "low",
+                    "false" => "none",
+                    other => other,
+                }
+            } else {
+                actual.as_str()
+            };
             let (invert, s) = s
                 .strip_prefix('!')
                 .map_or((false, s.as_str()), |x| (true, x));
@@ -257,6 +284,123 @@ fn cube(lo: Vec3, hi: Vec3, color: [u8; 4], tile: u16, faces: &mut Vec<Face>) {
     }
 }
 
+fn facing_turn(facing: &str) -> Mat3 {
+    let deg: f32 = match facing {
+        "west" => 90.,
+        "north" => 180.,
+        "east" => 270.,
+        _ => 0.,
+    };
+    Mat3::from_rotation_y(-deg.to_radians())
+}
+
+fn rot16_turn(rot: &str) -> Mat3 {
+    let step = rot.parse::<i32>().unwrap_or(0).rem_euclid(16) as f32;
+    Mat3::from_rotation_y(-(step * 22.5).to_radians())
+}
+
+fn chest_style(name: &str) -> Option<(&'static str, &'static str, [u8; 4], [u8; 4])> {
+    match name {
+        "chest" => Some((
+            "normal",
+            "minecraft:block/oak_planks",
+            [164, 114, 39, 255],
+            [185, 185, 185, 255],
+        )),
+        "trapped_chest" => Some((
+            "trapped",
+            "minecraft:block/oak_planks",
+            [164, 114, 39, 255],
+            [185, 185, 185, 255],
+        )),
+        "ender_chest" => Some((
+            "ender",
+            "minecraft:block/obsidian",
+            [38, 56, 60, 255],
+            [222, 203, 81, 255],
+        )),
+        "copper_chest" | "waxed_copper_chest" => Some((
+            "copper",
+            "minecraft:block/copper_block",
+            [191, 119, 83, 255],
+            [185, 185, 185, 255],
+        )),
+        "exposed_copper_chest" | "waxed_exposed_copper_chest" => Some((
+            "copper_exposed",
+            "minecraft:block/exposed_copper",
+            [169, 133, 108, 255],
+            [185, 185, 185, 255],
+        )),
+        "weathered_copper_chest" | "waxed_weathered_copper_chest" => Some((
+            "copper_weathered",
+            "minecraft:block/weathered_copper",
+            [113, 147, 119, 255],
+            [185, 185, 185, 255],
+        )),
+        "oxidized_copper_chest" | "waxed_oxidized_copper_chest" => Some((
+            "copper_oxidized",
+            "minecraft:block/oxidized_copper",
+            [78, 153, 130, 255],
+            [185, 185, 185, 255],
+        )),
+        _ => None,
+    }
+}
+
+type BoxFaceSpec = Option<(u16, [u8; 4], Option<[f32; 4]>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn push_box(
+    lo: [f32; 3],
+    hi: [f32; 3],
+    turn: Mat3,
+    face_specs: [BoxFaceSpec; 6],
+    force_translucent: bool,
+    cull_boundary: bool,
+    faces: &mut Vec<Face>,
+    within_unit_cube: &mut bool,
+) {
+    let lo_v = Vec3::from_array(lo);
+    let hi_v = Vec3::from_array(hi);
+    for (i, (_, d)) in DIRS.iter().enumerate() {
+        let Some((tile, color, uv_override)) = face_specs[i] else {
+            continue;
+        };
+        let points =
+            corners(lo_v, hi_v, i).map(|p| (turn * (p - Vec3::splat(8.)) + Vec3::splat(8.)) / 16.);
+        for p in &points {
+            if p.x < -1e-4
+                || p.x > 1.0001
+                || p.y < -1e-4
+                || p.y > 1.0001
+                || p.z < -1e-4
+                || p.z > 1.0001
+            {
+                *within_unit_cube = false;
+            }
+        }
+        let normal = turn * v(*d);
+        let cull = if cull_boundary {
+            let boundary = points
+                .iter()
+                .all(|p| (p.dot(normal) - normal.max(Vec3::ZERO).element_sum()).abs() < 0.001);
+            boundary.then(|| normal.round().as_ivec3().to_array())
+        } else {
+            None
+        };
+        let rect = uv_override.unwrap_or_else(|| implicit_uv(lo_v, hi_v, i));
+        faces.push(Face {
+            points,
+            normal,
+            cull,
+            uv: uv_rect(rect),
+            tile,
+            force_translucent,
+            color,
+        });
+    }
+}
+
 fn tint(state: &BlockState) -> [u8; 4] {
     match state.name.as_str() {
         "minecraft:redstone_wire" => {
@@ -283,13 +427,23 @@ fn tint(state: &BlockState) -> [u8; 4] {
         }
         "minecraft:spruce_leaves" => [97, 153, 97, 255],
         "minecraft:birch_leaves" => [128, 167, 85, 255],
+        "minecraft:cherry_leaves" | "minecraft:pale_oak_leaves" => [255; 4],
         "minecraft:grass_block"
+        | "minecraft:grass"
         | "minecraft:short_grass"
         | "minecraft:tall_grass"
         | "minecraft:fern"
         | "minecraft:large_fern"
         | "minecraft:potted_fern"
+        | "minecraft:bush"
+        | "minecraft:pink_petals"
+        | "minecraft:wildflowers"
         | "minecraft:sugar_cane" => [130, 179, 91, 255],
+        "minecraft:leaf_litter" => [155, 130, 75, 255],
+        "minecraft:melon_stem"
+        | "minecraft:pumpkin_stem"
+        | "minecraft:attached_melon_stem"
+        | "minecraft:attached_pumpkin_stem" => [160, 195, 65, 255],
         "minecraft:vine" | "minecraft:lily_pad" => [111, 159, 72, 255],
         n if n.starts_with("minecraft:") && n.ends_with("_leaves") => [113, 168, 76, 255],
         _ => [255; 4],
@@ -332,7 +486,9 @@ impl Assets {
         if is_invisible(&state.name) {
             return Some(Model::empty());
         }
-        let state_raw = self.state_json(&state.name)?;
+        let state_raw = self
+            .state_json(&state.name)
+            .or_else(|| legacy_block_alias(&state.name).and_then(|alias| self.state_json(alias)))?;
         let doc: BlockStateDoc = serde_json::from_str(state_raw).ok()?;
         let mut instances: Vec<&VariantItem> = Vec::new();
         if let Some(variants) = &doc.variants {
@@ -570,6 +726,7 @@ impl Assets {
         }
         let model = Arc::new(
             self.resolve_resource(state)
+                .or_else(|| self.special_model(state))
                 .unwrap_or_else(|| self.fallback_model(state)),
         );
         if state.name.len()
@@ -584,6 +741,384 @@ impl Assets {
             models.put(state.clone(), model.clone());
         }
         model
+    }
+
+    /// Textured geometry for vanilla blocks whose JSON models omit `elements`
+    /// (fluids, chests, banners, conduits, decorated pots, heads, end portals,
+    /// and copper golem statues).
+    fn special_model(&self, state: &BlockState) -> Option<Model> {
+        let name = state.name.strip_prefix("minecraft:")?;
+        let prop = |k: &str| state.properties.get(k).map(String::as_str).unwrap_or("");
+        let mut faces = Vec::new();
+        let mut within_unit_cube = true;
+
+        match name {
+            "water" | "bubble_column" => {
+                let tile = self.tile_id("minecraft:block/water_still").unwrap_or(0);
+                let color = if tile == 0 {
+                    base_color("water")
+                } else {
+                    [75, 119, 206, 255]
+                };
+                push_box(
+                    [0., 0., 0.],
+                    [16., 16., 16.],
+                    Mat3::IDENTITY,
+                    [Some((tile, color, None)); 6],
+                    true,
+                    true,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+                return Some(Model {
+                    faces,
+                    opaque_cube: false,
+                    full_cube: true,
+                    within_unit_cube: true,
+                });
+            }
+            "lava" => {
+                let tile = self.tile_id("minecraft:block/lava_still").unwrap_or(0);
+                let color = if tile == 0 {
+                    base_color("lava")
+                } else {
+                    [255; 4]
+                };
+                push_box(
+                    [0., 0., 0.],
+                    [16., 16., 16.],
+                    Mat3::IDENTITY,
+                    [Some((tile, color, None)); 6],
+                    false,
+                    true,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+                return Some(Model {
+                    faces,
+                    opaque_cube: true,
+                    full_cube: true,
+                    within_unit_cube: true,
+                });
+            }
+            "conduit" => {
+                let tile = self.tile_id("minecraft:block/conduit").unwrap_or(0);
+                let color = if tile == 0 {
+                    base_color("prismarine")
+                } else {
+                    [255; 4]
+                };
+                push_box(
+                    [5., 5., 5.],
+                    [11., 11., 11.],
+                    Mat3::IDENTITY,
+                    [Some((tile, color, Some([0., 0., 16., 16.]))); 6],
+                    false,
+                    false,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+                return Some(Model {
+                    faces,
+                    opaque_cube: false,
+                    full_cube: false,
+                    within_unit_cube,
+                });
+            }
+            "decorated_pot" => {
+                let tile = self
+                    .tile_id("minecraft:entity/decorated_pot/decorated_pot_side")
+                    .or_else(|| self.tile_id("minecraft:block/terracotta"))
+                    .unwrap_or(0);
+                let color = if tile == 0 {
+                    base_color("terracotta")
+                } else {
+                    [255; 4]
+                };
+                let turn = facing_turn(prop("facing"));
+                for (lo, hi) in [
+                    ([1., 0., 1.], [15., 16., 15.]),
+                    ([5., 16., 5.], [11., 17., 11.]),
+                    ([4., 17., 4.], [12., 20., 12.]),
+                ] {
+                    push_box(
+                        lo,
+                        hi,
+                        turn,
+                        [Some((tile, color, None)); 6],
+                        false,
+                        false,
+                        &mut faces,
+                        &mut within_unit_cube,
+                    );
+                }
+                return Some(Model {
+                    faces,
+                    opaque_cube: false,
+                    full_cube: false,
+                    within_unit_cube,
+                });
+            }
+            "end_portal" => {
+                push_box(
+                    [0., 0., 0.],
+                    [16., 12., 16.],
+                    Mat3::IDENTITY,
+                    [Some((0, [16, 20, 30, 255], None)); 6],
+                    false,
+                    true,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+                return Some(Model {
+                    faces,
+                    opaque_cube: false,
+                    full_cube: false,
+                    within_unit_cube: true,
+                });
+            }
+            "end_gateway" => {
+                push_box(
+                    [0., 0., 0.],
+                    [16., 16., 16.],
+                    Mat3::IDENTITY,
+                    [Some((0, [16, 20, 30, 255], None)); 6],
+                    false,
+                    true,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+                return Some(Model {
+                    faces,
+                    opaque_cube: true,
+                    full_cube: true,
+                    within_unit_cube: true,
+                });
+            }
+            _ => {}
+        }
+
+        if let Some((kind, fallback_tex, fallback_rgb, latch_rgb)) = chest_style(name) {
+            let fallback_tile = self.tile_id(fallback_tex).unwrap_or(0);
+            let pick = |suffix: &str| -> (u16, [u8; 4]) {
+                let tile = self
+                    .tile_id(&format!("minecraft:entity/chest/{kind}_{suffix}"))
+                    .unwrap_or(fallback_tile);
+                let color = if tile == 0 { fallback_rgb } else { [255; 4] };
+                (tile, color)
+            };
+            let (top_tile, top_color) = pick("top");
+            let (side_tile, side_color) = pick("side");
+            let (front_tile, front_color) = pick("front");
+            let latch_tile = self
+                .tile_id(&format!("minecraft:entity/chest/{kind}_latch"))
+                .unwrap_or(0);
+            let latch_color = if latch_tile == 0 { latch_rgb } else { [255; 4] };
+
+            let chest_type = prop("type");
+            let (x0, x1, lx0, lx1, skip_east, skip_west) = match chest_type {
+                // Canonical facing=south (+Z): `right` joins toward +X, `left` toward -X.
+                "right" => (1., 16., 15., 16., true, false),
+                "left" => (0., 15., 0., 1., false, true),
+                _ => (1., 15., 7., 9., false, false),
+            };
+            let turn = facing_turn(prop("facing"));
+            let body_faces = [
+                Some((front_tile, front_color, None)),
+                Some((side_tile, side_color, None)),
+                (!skip_east).then_some((side_tile, side_color, None)),
+                (!skip_west).then_some((side_tile, side_color, None)),
+                Some((top_tile, top_color, None)),
+                Some((top_tile, top_color, None)),
+            ];
+            push_box(
+                [x0, 0., 1.],
+                [x1, 14., 15.],
+                turn,
+                body_faces,
+                false,
+                false,
+                &mut faces,
+                &mut within_unit_cube,
+            );
+            push_box(
+                [lx0, 7., 15.],
+                [lx1, 11., 16.],
+                turn,
+                [Some((latch_tile, latch_color, Some([0., 0., 16., 16.]))); 6],
+                false,
+                false,
+                &mut faces,
+                &mut within_unit_cube,
+            );
+            return Some(Model {
+                faces,
+                opaque_cube: false,
+                full_cube: false,
+                within_unit_cube,
+            });
+        }
+
+        if let Some(color_name) = name
+            .strip_suffix("_wall_banner")
+            .or_else(|| name.strip_suffix("_banner"))
+        {
+            let wall = name.ends_with("_wall_banner");
+            let cloth_tile = self
+                .tile_id(&format!("minecraft:block/{color_name}_wool"))
+                .unwrap_or(0);
+            let cloth_color = if cloth_tile == 0 {
+                base_color(name)
+            } else {
+                [255; 4]
+            };
+            let wood_tile = self.tile_id("minecraft:block/oak_planks").unwrap_or(0);
+            let wood_color = if wood_tile == 0 {
+                base_color("oak_planks")
+            } else {
+                [255; 4]
+            };
+            if wall {
+                let turn = facing_turn(prop("facing"));
+                // Crossbar flush against the supporting wall (-Z in canonical south-facing space).
+                push_box(
+                    [1., 12.5, 0.],
+                    [15., 14.5, 2.],
+                    turn,
+                    [Some((wood_tile, wood_color, None)); 6],
+                    false,
+                    false,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+                // Hanging banner cloth extends down into the block below, matching vanilla.
+                push_box(
+                    [1., -14., 0.5],
+                    [15., 13., 1.5],
+                    turn,
+                    [Some((cloth_tile, cloth_color, Some([1., 0., 15., 16.]))); 6],
+                    false,
+                    false,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+            } else {
+                let turn = rot16_turn(prop("rotation"));
+                push_box(
+                    [7., 0., 7.],
+                    [9., 28., 9.],
+                    turn,
+                    [Some((wood_tile, wood_color, None)); 6],
+                    false,
+                    false,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+                push_box(
+                    [1., 28., 7.],
+                    [15., 30., 9.],
+                    turn,
+                    [Some((wood_tile, wood_color, None)); 6],
+                    false,
+                    false,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+                push_box(
+                    [1., 5., 9.],
+                    [15., 29., 10.],
+                    turn,
+                    [Some((cloth_tile, cloth_color, Some([1., 0., 15., 16.]))); 6],
+                    false,
+                    false,
+                    &mut faces,
+                    &mut within_unit_cube,
+                );
+            }
+            return Some(Model {
+                faces,
+                opaque_cube: false,
+                full_cube: false,
+                within_unit_cube,
+            });
+        }
+
+        if name.ends_with("copper_golem_statue") {
+            let tex = if name.contains("oxidized") {
+                "minecraft:block/oxidized_copper"
+            } else if name.contains("weathered") {
+                "minecraft:block/weathered_copper"
+            } else if name.contains("exposed") {
+                "minecraft:block/exposed_copper"
+            } else {
+                "minecraft:block/copper_block"
+            };
+            let tile = self.tile_id(tex).unwrap_or(0);
+            let color = if tile == 0 {
+                base_color(name)
+            } else {
+                [255; 4]
+            };
+            let turn = facing_turn(prop("facing"));
+            push_box(
+                [4., 0., 4.],
+                [12., 14., 12.],
+                turn,
+                [Some((tile, color, None)); 6],
+                false,
+                false,
+                &mut faces,
+                &mut within_unit_cube,
+            );
+            return Some(Model {
+                faces,
+                opaque_cube: false,
+                full_cube: false,
+                within_unit_cube,
+            });
+        }
+
+        if name.ends_with("_skull") || name.ends_with("_head") {
+            let wall = name.contains("_wall_");
+            let color = if name.starts_with("wither_") {
+                [52, 48, 48, 255]
+            } else if name.starts_with("skeleton_") {
+                [212, 210, 200, 255]
+            } else if name.starts_with("zombie_") {
+                [95, 130, 78, 255]
+            } else if name.starts_with("creeper_") {
+                [90, 165, 76, 255]
+            } else if name.starts_with("dragon_") {
+                [42, 38, 46, 255]
+            } else if name.starts_with("piglin_") {
+                [195, 145, 110, 255]
+            } else {
+                [198, 155, 123, 255]
+            };
+            let (lo, hi, turn) = if wall {
+                ([4., 4., 0.], [12., 12., 8.], facing_turn(prop("facing")))
+            } else {
+                ([4., 0., 4.], [12., 8., 12.], rot16_turn(prop("rotation")))
+            };
+            push_box(
+                lo,
+                hi,
+                turn,
+                [Some((0, color, None)); 6],
+                false,
+                false,
+                &mut faces,
+                &mut within_unit_cube,
+            );
+            return Some(Model {
+                faces,
+                opaque_cube: false,
+                full_cube: false,
+                within_unit_cube,
+            });
+        }
+
+        None
     }
 
     pub fn fallback_model(&self, state: &BlockState) -> Model {
@@ -638,7 +1173,26 @@ impl Assets {
             || name.contains("flower")
             || matches!(
                 name,
-                "fern" | "poppy" | "dandelion" | "short_grass" | "tall_grass"
+                "fern"
+                    | "large_fern"
+                    | "poppy"
+                    | "dandelion"
+                    | "grass"
+                    | "short_grass"
+                    | "tall_grass"
+                    | "oxeye_daisy"
+                    | "azure_bluet"
+                    | "blue_orchid"
+                    | "allium"
+                    | "lily_of_the_valley"
+                    | "rose_bush"
+                    | "peony"
+                    | "lilac"
+                    | "seagrass"
+                    | "tall_seagrass"
+                    | "kelp"
+                    | "kelp_plant"
+                    | "sweet_berry_bush"
             )
         {
             // Narrow crossed blades keep plants legible when the original cutout texture is absent.
