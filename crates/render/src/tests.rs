@@ -333,6 +333,12 @@ fn fallback_distinguishes_building_materials_without_textures() {
     let log = assets.model(&state("minecraft:oak_log"));
     let stripped = assets.model(&state("minecraft:stripped_oak_log"));
     assert!(log.faces[0].color[0] < stripped.faces[0].color[0]);
+    // Minecraft 26.4 calcite and packed ice families read as their material, not a brick.
+    let calcite = base_color("minecraft:polished_calcite_brick_stairs");
+    let ice = base_color("minecraft:packed_ice_brick_wall");
+    assert!(calcite[0].abs_diff(calcite[2]) < 8 && calcite[0] > 200);
+    assert!(ice[2] > ice[0] + 80 && ice[3] == 255);
+    assert!(base_color("minecraft:brittle_ice")[3] < 255);
 }
 
 #[test]
@@ -717,6 +723,24 @@ fn adjacent_water_and_glass_cull_internal_faces_and_fused_orbit_matches_software
     assert_eq!(q1, 6);
     assert_eq!(q2, 10, "internal water-water face should be culled");
 
+    // Ice culls against ice of any age (Minecraft 26.4 brittle ice), but not other blocks.
+    let aged = |age: &str| BlockState {
+        name: "minecraft:brittle_ice".into(),
+        properties: BTreeMap::from([("age".into(), age.into())]),
+    };
+    let mut ice = line(&[
+        "minecraft:brittle_ice",
+        "minecraft:brittle_ice",
+        "minecraft:ice",
+    ]);
+    ice.palette[1] = aged("0");
+    ice.palette[2] = aged("3");
+    let q = r.orbit_mesh(&ice, &cancel).unwrap().mesh.indices.len() / 6;
+    assert_eq!(
+        q, 16,
+        "only the brittle ice ages should share a culled face"
+    );
+
     // Fused parallel projection + axis-bucket culling must match software_mesh bit-for-bit.
     let scene = line(&[
         "minecraft:red_wool",
@@ -744,6 +768,78 @@ fn adjacent_water_and_glass_cull_internal_faces_and_fused_orbit_matches_software
         let reference = raster::draw_resolved(&sw, &r.assets, &r.pool, size, 2, &cancel).unwrap();
         assert_eq!(fused, reference, "mismatch on orbit step {step}");
     }
+}
+
+#[test]
+fn fast_thumbnails_flatten_dense_cutout_cubes_but_keep_sprite_silhouettes() {
+    // Like 26.4 icicle bases: a mostly opaque cutout sprite must not turn into a
+    // solid rectangle in flat-color thumbnails, while leaf-like cubes still flatten.
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("resources.zip");
+    let destination = dir.path().join("assets.pack");
+    let mut z = ZipWriter::new(File::create(&source).unwrap());
+    for (path, json) in [
+        (
+            "blockstates/hedge.json",
+            r#"{"variants":{"":{"model":"demo:block/hedge"}}}"#,
+        ),
+        (
+            "blockstates/spike.json",
+            r#"{"variants":{"":{"model":"demo:block/spike"}}}"#,
+        ),
+        (
+            "models/block/hedge.json",
+            r##"{"textures":{"all":"demo:paint/dense"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#all"},"south":{"texture":"#all"},"east":{"texture":"#all"},"west":{"texture":"#all"},"up":{"texture":"#all"},"down":{"texture":"#all"}}}]}"##,
+        ),
+        (
+            "models/block/spike.json",
+            r##"{"textures":{"all":"demo:paint/dense"},"elements":[{"from":[0.8,0,8],"to":[15.2,16,8],"rotation":{"origin":[8,8,8],"axis":"y","angle":45},"faces":{"north":{"texture":"#all"},"south":{"texture":"#all"}}},{"from":[8,0,0.8],"to":[8,16,15.2],"rotation":{"origin":[8,8,8],"axis":"y","angle":45},"faces":{"east":{"texture":"#all"},"west":{"texture":"#all"}}}]}"##,
+        ),
+    ] {
+        z.start_file(format!("assets/demo/{path}"), SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(json.as_bytes()).unwrap();
+    }
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        // 12 of 16 columns opaque: dense enough to flatten a leaf-like cube.
+        let row: Vec<u8> = (0..16)
+            .flat_map(|x| {
+                if x % 4 == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    [120, 190, 240, 255]
+                }
+            })
+            .collect();
+        writer.write_image_data(&row.repeat(16)).unwrap();
+    }
+    z.start_file(
+        "assets/demo/textures/paint/dense.png",
+        SimpleFileOptions::default(),
+    )
+    .unwrap();
+    z.write_all(&png_bytes).unwrap();
+    z.finish().unwrap();
+    prepare_assets(&source, &destination).unwrap();
+    let r = cpu(Assets::read(&destination).unwrap());
+    let cancel = AtomicBool::new(false);
+    let flat_uv = r.assets.uv(0, [8.0, 8.0]);
+    let is_flat = |v: &crate::mesh::Vertex| {
+        (v.uv[0] - flat_uv[0]).abs() < 1e-6 && (v.uv[1] - flat_uv[1]).abs() < 1e-6
+    };
+    let hedge = r
+        .mesh(&line(&["demo:hedge"]), Quality::Fast, &cancel)
+        .unwrap();
+    assert!(!hedge.vertices.is_empty() && hedge.vertices.iter().all(is_flat));
+    let spike = r
+        .mesh(&line(&["demo:spike"]), Quality::Fast, &cancel)
+        .unwrap();
+    assert!(!spike.vertices.is_empty() && !spike.vertices.iter().any(is_flat));
 }
 
 #[test]

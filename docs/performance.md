@@ -40,7 +40,7 @@ Stage medians are computed independently. Total includes hashing, scheduling/cac
 
 ## Reproduce
 
-Set `LITEMATIC_ASSET_PACK` to the prepared 1.21.1 pack as in the [source build instructions](../README.md#build-and-diagnose) and use a clean user asset configuration. The bench command exports each rendered PNG once and writes per-phase measurements to stdout.
+Set `LITEMATIC_ASSET_PACK` to the prepared 26.4 pack as in the [source build instructions](../README.md#build-and-diagnose) and use a clean user asset configuration. The bench command exports each rendered PNG once and writes per-phase measurements to stdout.
 
 ```sh
 cargo run --locked --release -p litematic-core --example fixtures -- fixtures
