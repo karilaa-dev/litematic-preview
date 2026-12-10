@@ -2,6 +2,7 @@
 //! v5–7 (`.litematic`) and Sponge schematics v1–3 (`.schem`).
 mod nbt;
 mod sponge;
+mod stream;
 
 use anyhow::{ensure, Context, Result};
 use fastnbt::borrow::LongArray;
@@ -13,10 +14,46 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_EXPANDED_BYTES: usize = 512 * 1024 * 1024;
+const FAST_INFLATE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CELLS: usize = 16 * 1024 * 1024;
-const MAX_REGIONS: usize = 1024;
-const MAX_STATES: usize = 65_536;
+pub(crate) const MAX_RAW_CELLS: usize = 1_000_000_000;
+const DOWNSAMPLED_BYTES_BUDGET: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_REGIONS: usize = 1024;
+pub(crate) const MAX_STATES: usize = 65_536;
+
+pub(crate) fn normalize_block_name(name: &mut String) {
+    if !name.contains(':') {
+        name.insert_str(0, "minecraft:");
+    }
+}
+
+pub(crate) fn choose_scale(raw_sizes: &[[u32; 3]], wide_palette: bool) -> u32 {
+    let total_raw: u128 = raw_sizes
+        .iter()
+        .map(|&[x, y, z]| u128::from(x) * u128::from(y) * u128::from(z))
+        .sum();
+    if total_raw <= MAX_CELLS as u128 {
+        return 1;
+    }
+    let elem_bytes = if wide_palette { 2u128 } else { 1u128 };
+    let max_cells = (DOWNSAMPLED_BYTES_BUDGET as u128) / elem_bytes;
+    let mut scale = 2u32;
+    loop {
+        let cells: u128 = raw_sizes
+            .iter()
+            .map(|&[x, y, z]| {
+                u128::from(x.div_ceil(scale))
+                    * u128::from(y.div_ceil(scale))
+                    * u128::from(z.div_ceil(scale))
+            })
+            .sum();
+        if cells <= max_cells || scale >= 1 << 20 {
+            return scale;
+        }
+        scale <<= 1;
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "PascalCase")]
@@ -67,20 +104,28 @@ pub struct Region {
     pub name: String,
     /// Minimum inclusive world coordinate, even for negative region sizes.
     pub min: [i32; 3],
+    /// Dimensions of the stored `blocks` grid (equals `raw_size` when `scale == 1`).
     pub size: [u32; 3],
+    /// Full-resolution world dimensions of this region.
+    pub raw_size: [u32; 3],
+    /// Power-of-two voxel stride per stored cell (`1` = full resolution).
+    pub scale: u32,
+    /// Exact full-resolution non-air block count when `scale > 1` (`None` when `scale == 1`).
+    pub raw_blocks: Option<u64>,
     /// Global palette indices. X varies first, then Z, then Y.
     pub blocks: Blocks,
 }
 
 impl Region {
     pub fn block_at(&self, xyz: [i32; 3]) -> Option<u32> {
+        let scale = self.scale.max(1);
         let mut local = [0; 3];
         for i in 0..3 {
             let d = u32::try_from(i64::from(xyz[i]) - i64::from(self.min[i])).ok()?;
-            if d >= self.size[i] {
+            if d >= self.raw_size[i] {
                 return None;
             }
-            local[i] = d as usize;
+            local[i] = (d / scale).min(self.size[i] - 1) as usize;
         }
         let [x, y, z] = local;
         Some(
@@ -129,7 +174,7 @@ impl Scene {
         for r in &self.regions {
             for i in 0..3 {
                 min[i] = min[i].min(r.min[i]);
-                max[i] = max[i].max(r.min[i] + (r.size[i] - 1) as i32);
+                max[i] = max[i].max(r.min[i] + (r.raw_size[i] - 1) as i32);
             }
         }
         Some((min, max))
@@ -147,43 +192,59 @@ impl Scene {
                 .iter()
                 .filter(|b| {
                     (0..3).all(|k| {
-                        i64::from(r.min[k]) < i64::from(b.min[k]) + i64::from(b.size[k])
-                            && i64::from(b.min[k]) < i64::from(r.min[k]) + i64::from(r.size[k])
+                        i64::from(r.min[k]) < i64::from(b.min[k]) + i64::from(b.raw_size[k])
+                            && i64::from(b.min[k]) < i64::from(r.min[k]) + i64::from(r.raw_size[k])
                     })
                 })
                 .collect();
             if later.is_empty() {
-                blocks += match &r.blocks {
-                    Blocks::U8(v) => v.iter().filter(|&&b| b != 0).count() as u64,
-                    Blocks::U16(v) => v.iter().filter(|&&b| b != 0).count() as u64,
-                };
+                if let Some(raw_count) = r.raw_blocks {
+                    blocks += raw_count;
+                } else {
+                    blocks += match &r.blocks {
+                        Blocks::U8(v) => v.iter().filter(|&&b| b != 0).count() as u64,
+                        Blocks::U16(v) => v.iter().filter(|&&b| b != 0).count() as u64,
+                    };
+                }
                 continue;
             }
             let [sx, sy, sz] = r.size.map(|n| n as usize);
+            let scale = i64::from(r.scale.max(1));
+            let mut total_grid = 0u64;
+            let mut uncovered_grid = 0u64;
             for y in 0..sy {
-                let wy = r.min[1] + y as i32;
+                let wy = i64::from(r.min[1]) + y as i64 * scale;
                 let yb = y * sz * sx;
                 for z in 0..sz {
-                    let wz = r.min[2] + z as i32;
+                    let wz = i64::from(r.min[2]) + z as i64 * scale;
                     let zb = yb + z * sx;
                     for x in 0..sx {
                         if r.blocks.get(zb + x) == 0 {
                             continue;
                         }
-                        let wx = r.min[0] + x as i32;
+                        total_grid += 1;
+                        let wx = i64::from(r.min[0]) + x as i64 * scale;
                         let covered = later.iter().any(|b| {
-                            wx >= b.min[0]
-                                && i64::from(wx) < i64::from(b.min[0]) + i64::from(b.size[0])
-                                && wy >= b.min[1]
-                                && i64::from(wy) < i64::from(b.min[1]) + i64::from(b.size[1])
-                                && wz >= b.min[2]
-                                && i64::from(wz) < i64::from(b.min[2]) + i64::from(b.size[2])
+                            wx >= i64::from(b.min[0])
+                                && wx < i64::from(b.min[0]) + i64::from(b.raw_size[0])
+                                && wy >= i64::from(b.min[1])
+                                && wy < i64::from(b.min[1]) + i64::from(b.raw_size[1])
+                                && wz >= i64::from(b.min[2])
+                                && wz < i64::from(b.min[2]) + i64::from(b.raw_size[2])
                         });
                         if !covered {
-                            blocks += 1;
+                            uncovered_grid += 1;
                         }
                     }
                 }
+            }
+            if let Some(raw_count) = r.raw_blocks {
+                if total_grid > 0 {
+                    blocks += (u128::from(raw_count) * u128::from(uncovered_grid)
+                        / u128::from(total_grid)) as u64;
+                }
+            } else {
+                blocks += uncovered_grid;
             }
         }
         SceneStats { blocks, size }
@@ -244,7 +305,12 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn inflate(bytes: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>> {
+enum Inflated {
+    InMemory(Vec<u8>),
+    Stream,
+}
+
+fn inflate_fast(bytes: &[u8], cancel: &AtomicBool) -> Result<Inflated> {
     ensure!(
         bytes.len() <= MAX_COMPRESSED_BYTES,
         "compressed schematic exceeds 32 MiB"
@@ -252,15 +318,16 @@ fn inflate(bytes: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>> {
     check_cancel(cancel)?;
     let hint = if bytes.len() >= 18 {
         let isize_le = u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()) as usize;
-        isize_le
-            .min(bytes.len().saturating_mul(64))
-            .min(MAX_EXPANDED_BYTES)
+        if isize_le > FAST_INFLATE_BYTES {
+            return Ok(Inflated::Stream);
+        }
+        isize_le.min(bytes.len().saturating_mul(64))
     } else {
         0
     };
     let mut stream = GzDecoder::new(bytes);
     let cap = if hint > 0 {
-        (hint + 1).min(MAX_EXPANDED_BYTES + 1)
+        (hint + 1).min(FAST_INFLATE_BYTES + 1)
     } else {
         32 * 1024
     };
@@ -276,7 +343,7 @@ fn inflate(bytes: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>> {
             } else {
                 64 * 1024
             };
-            (MAX_EXPANDED_BYTES + 1 - len).min(step)
+            (FAST_INFLATE_BYTES + 1 - len).min(step)
         };
         let end = len + target;
         if out.len() < end {
@@ -290,16 +357,15 @@ fn inflate(bytes: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>> {
             break;
         }
         len += n;
-        ensure!(
-            len <= MAX_EXPANDED_BYTES,
-            "expanded schematic exceeds 64 MiB"
-        );
+        if len > FAST_INFLATE_BYTES {
+            return Ok(Inflated::Stream);
+        }
     }
     ensure!(stream.into_inner().is_empty(), "trailing gzip data");
-    Ok(out)
+    Ok(Inflated::InMemory(out))
 }
 
-fn decode_preview(bytes: &[u8]) -> Option<Preview> {
+pub(crate) fn decode_preview(bytes: &[u8]) -> Option<Preview> {
     let n = bytes.len() / 4;
     let side = n.isqrt();
     if side == 0 || side > 1024 || side * side != n {
@@ -319,13 +385,17 @@ fn decode_preview(bytes: &[u8]) -> Option<Preview> {
 
 /// Extract the optional saved image without deserializing the voxel grid.
 pub fn embedded(bytes: &[u8], cancel: &AtomicBool) -> Result<Option<Preview>> {
-    let nbt = inflate(bytes, cancel)?;
-    if sponge::is_sponge(&nbt, cancel) {
-        return Ok(None);
+    match inflate_fast(bytes, cancel)? {
+        Inflated::Stream => stream::embedded(bytes, cancel),
+        Inflated::InMemory(nbt) => {
+            if sponge::is_sponge(&nbt, cancel) {
+                return Ok(None);
+            }
+            let validated = nbt::validate(&nbt, cancel)?;
+            check_cancel(cancel)?;
+            Ok(validated.preview.and_then(decode_preview))
+        }
     }
-    let validated = nbt::validate(&nbt, cancel)?;
-    check_cancel(cancel)?;
-    Ok(validated.preview.and_then(decode_preview))
 }
 
 #[derive(Debug)]
@@ -337,27 +407,35 @@ pub enum Quick {
 /// Obtain a saved image, or decode the scene for generated previews.
 /// The fallback reuses the same admitted, inflated NBT.
 pub fn parse_quick(bytes: &[u8], cancel: &AtomicBool) -> Result<Quick> {
-    let nbt = inflate(bytes, cancel)?;
-    if sponge::is_sponge(&nbt, cancel) {
-        return sponge::parse(&nbt, cancel).map(Quick::Scene);
-    }
-    let validated = nbt::validate(&nbt, cancel)?;
-    check_cancel(cancel)?;
-    match validated.preview.and_then(decode_preview) {
-        Some(image) => Ok(Quick::Preview(image)),
-        None => decode_scene(&nbt, None, &validated.region_words, cancel).map(Quick::Scene),
+    match inflate_fast(bytes, cancel)? {
+        Inflated::Stream => stream::parse_quick(bytes, cancel),
+        Inflated::InMemory(nbt) => {
+            if sponge::is_sponge(&nbt, cancel) {
+                return sponge::parse(&nbt, cancel).map(Quick::Scene);
+            }
+            let validated = nbt::validate(&nbt, cancel)?;
+            check_cancel(cancel)?;
+            match validated.preview.and_then(decode_preview) {
+                Some(image) => Ok(Quick::Preview(image)),
+                None => decode_scene(&nbt, None, &validated.region_words, cancel).map(Quick::Scene),
+            }
+        }
     }
 }
 
 pub fn parse(bytes: &[u8], cancel: &AtomicBool) -> Result<Scene> {
-    let nbt = inflate(bytes, cancel)?;
-    if sponge::is_sponge(&nbt, cancel) {
-        return sponge::parse(&nbt, cancel);
+    match inflate_fast(bytes, cancel)? {
+        Inflated::Stream => stream::parse(bytes, cancel),
+        Inflated::InMemory(nbt) => {
+            if sponge::is_sponge(&nbt, cancel) {
+                return sponge::parse(&nbt, cancel);
+            }
+            let validated = nbt::validate(&nbt, cancel)?;
+            check_cancel(cancel)?;
+            let preview = validated.preview.and_then(decode_preview);
+            decode_scene(&nbt, preview, &validated.region_words, cancel)
+        }
     }
-    let validated = nbt::validate(&nbt, cancel)?;
-    check_cancel(cancel)?;
-    let preview = validated.preview.and_then(decode_preview);
-    decode_scene(&nbt, preview, &validated.region_words, cancel)
 }
 
 fn decode_scene(
@@ -367,7 +445,7 @@ fn decode_scene(
     cancel: &AtomicBool,
 ) -> Result<Scene> {
     let raw: Document =
-        fastnbt::from_bytes_with_opts(nbt, fastnbt::DeOpts::new().max_seq_len(MAX_EXPANDED_BYTES))
+        fastnbt::from_bytes_with_opts(nbt, fastnbt::DeOpts::new().max_seq_len(FAST_INFLATE_BYTES))
             .context("invalid schematic fields")?;
 
     let air = BlockState {
@@ -376,17 +454,30 @@ fn decode_scene(
     };
     let mut palette = vec![air.clone()];
     let mut state_ids = HashMap::from([(air, 0u32)]);
-    let mut regions = Vec::with_capacity(raw.regions.len());
-    let mut cells = 0;
+
+    struct Prepared<'a> {
+        name: String,
+        min: [i32; 3],
+        raw_size: [u32; 3],
+        volume: usize,
+        width: u32,
+        local: Vec<u32>,
+        block_states: LongArray<'a>,
+    }
+
+    let mut prepared = Vec::with_capacity(raw.regions.len());
+    let mut raw_sizes = Vec::with_capacity(raw.regions.len());
+    let mut total_raw = 0usize;
+
     for (name, r) in raw.regions {
         check_cancel(cancel)?;
         let pos = [r.position.x, r.position.y, r.position.z];
         let signed = [r.size.x, r.size.y, r.size.z];
-        let size = signed.map(i32::unsigned_abs);
+        let raw_size = signed.map(i32::unsigned_abs);
         let mut min = pos;
         let mut volume = 1usize;
         for i in 0..3 {
-            ensure!(size[i] > 0, "zero-sized region");
+            ensure!(raw_size[i] > 0, "zero-sized region");
             let other = pos[i]
                 .checked_add(signed[i] - signed[i].signum())
                 .context("region coordinate overflow")?;
@@ -396,11 +487,15 @@ fn decode_scene(
             );
             min[i] = pos[i].min(other);
             volume = volume
-                .checked_mul(size[i] as usize)
+                .checked_mul(raw_size[i] as usize)
                 .context("region volume overflow")?;
         }
-        ensure!(volume <= MAX_CELLS - cells, "scene exceeds voxel budget");
-        cells += volume;
+        ensure!(
+            volume <= MAX_RAW_CELLS - total_raw,
+            "scene exceeds voxel budget"
+        );
+        total_raw += volume;
+        raw_sizes.push(raw_size);
         let local_len = r.block_state_palette.len();
         ensure!(
             (1..=MAX_STATES).contains(&local_len),
@@ -412,9 +507,7 @@ fn decode_scene(
                 check_cancel(cancel)?;
             }
             ensure!(!state.name.is_empty(), "empty block identifier");
-            if !state.name.contains(':') {
-                state.name.insert_str(0, "minecraft:");
-            }
+            normalize_block_name(&mut state.name);
             let id = if matches!(
                 state.name.as_str(),
                 "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
@@ -433,15 +526,70 @@ fn decode_scene(
             local.push(id);
         }
         let width = (usize::BITS - (local_len - 1).leading_zeros()).max(2);
-        let blocks = match region_words.get(name.as_bytes()) {
-            Some(&raw_words) => unpack_bytes(raw_words, volume, width, &local, cancel),
-            None => unpack(r.block_states, volume, width, &local, cancel),
-        }
-        .with_context(|| format!("region {name}"))?;
-        regions.push(Region {
+        prepared.push(Prepared {
             name,
             min,
+            raw_size,
+            volume,
+            width,
+            local,
+            block_states: r.block_states,
+        });
+    }
+
+    let scale = choose_scale(&raw_sizes, palette.len() > 256);
+    let mut regions = Vec::with_capacity(prepared.len());
+
+    for p in prepared {
+        let (blocks, size, raw_blocks) = if scale > 1 {
+            let max_global = p.local.iter().copied().max().unwrap_or(0);
+            let wide = max_global > u8::MAX as u32;
+            let expected = (p.volume * p.width as usize).div_ceil(64);
+            let (blocks, grid_size, count) = match region_words.get(p.name.as_bytes()) {
+                Some(&raw_words) => {
+                    let words = raw_words.as_chunks::<8>().0;
+                    ensure!(
+                        raw_words.len().is_multiple_of(8) && words.len() == expected,
+                        "packed word count does not match dimensions and palette"
+                    );
+                    stream::unpack_slice_downsampled(
+                        words, p.raw_size, scale, p.width, &p.local, wide, cancel,
+                    )
+                }
+                None => {
+                    ensure!(
+                        p.block_states.iter().count() == expected,
+                        "packed word count does not match dimensions and palette"
+                    );
+                    let mut iter = p.block_states.iter().map(|w| w as u64);
+                    stream::unpack_words_downsampled(
+                        || iter.next().context("truncated block states"),
+                        p.raw_size,
+                        scale,
+                        p.width,
+                        &p.local,
+                        wide,
+                        cancel,
+                    )
+                }
+            }
+            .with_context(|| format!("region {}", p.name))?;
+            (blocks, grid_size, Some(count))
+        } else {
+            let blocks = match region_words.get(p.name.as_bytes()) {
+                Some(&raw_words) => unpack_bytes(raw_words, p.volume, p.width, &p.local, cancel),
+                None => unpack(p.block_states, p.volume, p.width, &p.local, cancel),
+            }
+            .with_context(|| format!("region {}", p.name))?;
+            (blocks, p.raw_size, None)
+        };
+        regions.push(Region {
+            name: p.name,
+            min: p.min,
             size,
+            raw_size: p.raw_size,
+            scale,
+            raw_blocks,
             blocks,
         });
     }

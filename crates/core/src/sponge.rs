@@ -1,6 +1,9 @@
 //! Bounded reader for Sponge schematics (`.schem`, versions 1–3), as written
 //! by WorldEdit, FastAsyncWorldEdit and Amulet.
-use super::{check_cancel, BlockState, Blocks, Region, Scene, MAX_CELLS, MAX_STATES};
+use super::{
+    check_cancel, choose_scale, stream, BlockState, Blocks, Region, Scene, MAX_CELLS,
+    MAX_RAW_CELLS, MAX_STATES,
+};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::AtomicBool;
@@ -258,59 +261,24 @@ fn block_state(key: &[u8]) -> Result<BlockState> {
     Ok(BlockState { name, properties })
 }
 
-pub(super) fn parse(nbt: &[u8], cancel: &AtomicBool) -> Result<Scene> {
-    let mut c = cursor(nbt, cancel);
-    ensure!(c.byte()? == 10, "expected NBT root compound");
-    c.string()?;
-    c.value(10, 0, At::Root)?;
-    ensure!(c.rest.is_empty(), "trailing NBT data");
-    let f = if c.nested { c.body } else { c.root };
-    let version = f.version.context("missing Sponge schematic Version")?;
-    ensure!(
-        (1..=3).contains(&version),
-        "unsupported Sponge schematic version {version}"
-    );
-    let data_version = f.data_version.unwrap_or(1519);
-    ensure!(
-        data_version >= 1519,
-        "pre-flattening Minecraft block states are unsupported"
-    );
-    let size = f.size.map(|s| s.map(u32::from));
-    let [Some(w), Some(h), Some(l)] = size else {
-        bail!("missing schematic dimensions");
-    };
-    ensure!(w > 0 && h > 0 && l > 0, "zero-sized schematic");
-    let min = f.offset.unwrap_or_default();
-    for (i, &dim) in [w, h, l].iter().enumerate() {
-        let other = min[i]
-            .checked_add((dim - 1) as i32)
-            .context("schematic coordinate overflow")?;
-        ensure!(
-            min[i].unsigned_abs().max(other.unsigned_abs()) <= MAX_COORD,
-            "coordinate outside supported world bounds"
-        );
-    }
-    let volume = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|v| v.checked_mul(l as usize))
-        .context("region volume overflow")?;
-    ensure!(volume <= MAX_CELLS, "scene exceeds voxel budget");
-    ensure!(!f.palette.is_empty(), "missing block palette");
-    let data = f.data.context("missing block data")?;
-
+pub(crate) fn build_palette<'a>(
+    entries: impl Iterator<Item = (&'a [u8], i32)>,
+    cancel: &AtomicBool,
+) -> Result<(Vec<BlockState>, Vec<u32>)> {
+    let entries: Vec<(&[u8], i32)> = entries.collect();
     let air = BlockState {
         name: "minecraft:air".into(),
         properties: BTreeMap::new(),
     };
     let mut palette = vec![air.clone()];
     let mut ids = HashMap::from([(air, 0u32)]);
-    let max_index = f.palette.iter().map(|p| p.1).max().unwrap_or(0);
+    let max_index = entries.iter().map(|p| p.1).max().unwrap_or(0);
     ensure!(
-        (0..MAX_STATES as i32 * 4).contains(&max_index) && f.palette.iter().all(|p| p.1 >= 0),
+        (0..MAX_STATES as i32 * 4).contains(&max_index) && entries.iter().all(|p| p.1 >= 0),
         "invalid palette index"
     );
     let mut local = vec![u32::MAX; max_index as usize + 1];
-    for (i, (key, index)) in f.palette.iter().enumerate() {
+    for (i, &(key, index)) in entries.iter().enumerate() {
         if i.is_multiple_of(1024) {
             check_cancel(cancel)?;
         }
@@ -333,47 +301,98 @@ pub(super) fn parse(nbt: &[u8], cancel: &AtomicBool) -> Result<Scene> {
             palette.push(state);
             id
         };
-        let slot = &mut local[*index as usize];
+        let slot = &mut local[index as usize];
         ensure!(*slot == u32::MAX, "duplicate palette index");
         *slot = id;
     }
+    Ok((palette, local))
+}
+
+pub(super) fn parse(nbt: &[u8], cancel: &AtomicBool) -> Result<Scene> {
+    let mut c = cursor(nbt, cancel);
+    ensure!(c.byte()? == 10, "expected NBT root compound");
+    c.string()?;
+    c.value(10, 0, At::Root)?;
+    ensure!(c.rest.is_empty(), "trailing NBT data");
+    let f = if c.nested { c.body } else { c.root };
+    let version = f.version.context("missing Sponge schematic Version")?;
+    ensure!(
+        (1..=3).contains(&version),
+        "unsupported Sponge schematic version {version}"
+    );
+    let data_version = f.data_version.unwrap_or(1519);
+    ensure!(
+        data_version >= 1519,
+        "pre-flattening Minecraft block states are unsupported"
+    );
+    let size = f.size.map(|s| s.map(u32::from));
+    let [Some(w), Some(h), Some(l)] = size else {
+        bail!("missing schematic dimensions");
+    };
+    ensure!(w > 0 && h > 0 && l > 0, "zero-sized schematic");
+    let raw_size = [w, h, l];
+    let min = f.offset.unwrap_or_default();
+    for (i, &dim) in raw_size.iter().enumerate() {
+        let other = min[i]
+            .checked_add((dim - 1) as i32)
+            .context("schematic coordinate overflow")?;
+        ensure!(
+            min[i].unsigned_abs().max(other.unsigned_abs()) <= MAX_COORD,
+            "coordinate outside supported world bounds"
+        );
+    }
+    let volume = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|v| v.checked_mul(l as usize))
+        .context("region volume overflow")?;
+    ensure!(volume <= MAX_RAW_CELLS, "scene exceeds voxel budget");
+    ensure!(!f.palette.is_empty(), "missing block palette");
+    let data = f.data.context("missing block data")?;
+
+    let (palette, local) = build_palette(f.palette.iter().copied(), cancel)?;
 
     // Unsigned LEB128 indices; X varies first, then Z, then Y, matching Region.
     let wide = palette.len() > 256;
-    let mut blocks = if wide {
-        Blocks::U16(vec![0; volume])
-    } else {
-        Blocks::U8(vec![0; volume])
-    };
+    let scale = choose_scale(&[raw_size], wide);
     let mut pos = 0usize;
-    for i in 0..volume {
-        if i.is_multiple_of(65_536) {
-            check_cancel(cancel)?;
+    let mut read_byte = || -> Result<u8> {
+        let b = *data.get(pos).context("truncated block data")?;
+        pos += 1;
+        Ok(b)
+    };
+    let (blocks, grid_size, raw_blocks) = if scale > 1 {
+        if wide {
+            let mut writer = stream::DownsampleWriter::<u16>::new(raw_size, scale);
+            stream::decode_sponge_varints(&mut read_byte, volume, &local, cancel, |id| {
+                writer.push(id, |x| x as u16)
+            })?;
+            let (v, gs, count) = writer.finish();
+            (Blocks::U16(v), gs, Some(count))
+        } else {
+            let mut writer = stream::DownsampleWriter::<u8>::new(raw_size, scale);
+            stream::decode_sponge_varints(&mut read_byte, volume, &local, cancel, |id| {
+                writer.push(id, |x| x as u8)
+            })?;
+            let (v, gs, count) = writer.finish();
+            (Blocks::U8(v), gs, Some(count))
         }
-        let mut value = 0u32;
-        let mut shift = 0;
-        loop {
-            let b = *data.get(pos).context("truncated block data")?;
-            pos += 1;
-            ensure!(
-                shift < 28 || (shift == 28 && (b & 0xF0) == 0),
-                "oversized block data varint"
-            );
-            value |= u32::from(b & 0x7F) << shift;
-            shift += 7;
-            if b & 0x80 == 0 {
-                break;
+    } else {
+        ensure!(volume <= MAX_CELLS, "scene exceeds voxel budget");
+        let mut blocks = if wide {
+            Blocks::U16(vec![0; volume])
+        } else {
+            Blocks::U8(vec![0; volume])
+        };
+        let mut i = 0usize;
+        stream::decode_sponge_varints(&mut read_byte, volume, &local, cancel, |id| {
+            match &mut blocks {
+                Blocks::U8(v) => v[i] = id as u8,
+                Blocks::U16(v) => v[i] = id as u16,
             }
-        }
-        let id = *local
-            .get(value as usize)
-            .filter(|&&id| id != u32::MAX)
-            .context("block palette index out of range")?;
-        match &mut blocks {
-            Blocks::U8(v) => v[i] = id as u8,
-            Blocks::U16(v) => v[i] = id as u16,
-        }
-    }
+            i += 1;
+        })?;
+        (blocks, raw_size, None)
+    };
     ensure!(pos == data.len(), "trailing block data");
     Ok(Scene {
         version,
@@ -382,7 +401,10 @@ pub(super) fn parse(nbt: &[u8], cancel: &AtomicBool) -> Result<Scene> {
         regions: vec![Region {
             name: "Schematic".into(),
             min,
-            size: [w, h, l],
+            size: grid_size,
+            raw_size,
+            scale,
+            raw_blocks,
             blocks,
         }],
         preview: None,

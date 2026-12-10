@@ -11,12 +11,12 @@ const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 
 #[derive(Default)]
 struct Scratch {
-    sample_cap: u32,
+    sample_cap: [u32; 2],
     color: Option<w::Texture>,
     color_view: Option<w::TextureView>,
     depth: Option<w::Texture>,
     depth_view: Option<w::TextureView>,
-    resolve_cap: u32,
+    resolve_cap: [u32; 2],
     resolve_tex: Option<w::Texture>,
     resolve_view: Option<w::TextureView>,
     resolve_bg: Option<w::BindGroup>,
@@ -42,11 +42,12 @@ pub(crate) struct Gpu {
     group: w::BindGroup,
     camera: w::Buffer,
     scratch: Mutex<Scratch>,
+    pub max_tex_dim: u32,
     pub name: String,
 }
 
-fn round_cap(n: u32) -> u32 {
-    n.div_ceil(64).saturating_mul(64).min(2048)
+fn round_cap(n: u32, max_dim: u32) -> u32 {
+    n.div_ceil(64).saturating_mul(64).min(max_dim)
 }
 
 impl Gpu {
@@ -90,11 +91,14 @@ impl Gpu {
             anyhow::bail!("software adapter skipped");
         }
         let name = format!("{} ({:?})", info.name, info.backend);
+        let max_tex_dim = adapter.limits().max_texture_dimension_2d.clamp(2048, 4096);
+        let mut limits = w::Limits::downlevel_defaults();
+        limits.max_texture_dimension_2d = max_tex_dim;
         let (device, queue) = adapter
             .request_device(
                 &w::DeviceDescriptor {
                     label: Some("Litematic Preview"),
-                    required_limits: w::Limits::downlevel_defaults(),
+                    required_limits: limits,
                     ..Default::default()
                 },
                 None,
@@ -204,6 +208,7 @@ impl Gpu {
             group,
             camera,
             scratch: Mutex::new(Scratch::default()),
+            max_tex_dim,
             name,
         })
     }
@@ -351,12 +356,12 @@ impl Gpu {
         }
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
 
-        let max_samples = samples[0].max(samples[1]);
-        if max_samples > s.sample_cap {
-            let cap = round_cap(max_samples);
+        if samples[0] > s.sample_cap[0] || samples[1] > s.sample_cap[1] {
+            let cap_w = round_cap(samples[0].max(s.sample_cap[0]), self.max_tex_dim);
+            let cap_h = round_cap(samples[1].max(s.sample_cap[1]), self.max_tex_dim);
             let extent = w::Extent3d {
-                width: cap,
-                height: cap,
+                width: cap_w,
+                height: cap_h,
                 depth_or_array_layers: 1,
             };
             let color = self.device.create_texture(&w::TextureDescriptor {
@@ -386,19 +391,19 @@ impl Gpu {
             s.color = Some(color);
             s.depth = Some(depth);
             s.resolve_bg = None;
-            s.sample_cap = cap;
+            s.sample_cap = [cap_w, cap_h];
         }
 
         let do_resolve = resolve_on_gpu && scale == 2;
         if do_resolve {
-            let max_size = width.max(height);
-            if max_size > s.resolve_cap {
-                let cap = round_cap(max_size);
+            if width > s.resolve_cap[0] || height > s.resolve_cap[1] {
+                let cap_w = round_cap(width.max(s.resolve_cap[0]), self.max_tex_dim);
+                let cap_h = round_cap(height.max(s.resolve_cap[1]), self.max_tex_dim);
                 let resolve_tex = self.device.create_texture(&w::TextureDescriptor {
                     label: Some("offscreen resolve"),
                     size: w::Extent3d {
-                        width: cap,
-                        height: cap,
+                        width: cap_w,
+                        height: cap_h,
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -410,7 +415,7 @@ impl Gpu {
                 });
                 s.resolve_view = Some(resolve_tex.create_view(&Default::default()));
                 s.resolve_tex = Some(resolve_tex);
-                s.resolve_cap = cap;
+                s.resolve_cap = [cap_w, cap_h];
             }
             if s.resolve_bg.is_none() {
                 let bg = self.device.create_bind_group(&w::BindGroupDescriptor {
@@ -516,15 +521,37 @@ impl Gpu {
             pass.set_bind_group(0, &self.group, &[]);
             if mesh.solid_indices > 0 {
                 pass.set_pipeline(&self.solid);
-                pass.draw_indexed(0..mesh.solid_indices, 0, 0..1);
+                if let Some(p) = view.filter(|_| mesh.has_orbit_buckets) {
+                    let vis = p.visible_buckets();
+                    for (b, range) in mesh.solid_buckets.iter().enumerate() {
+                        if vis[b] && !range.is_empty() {
+                            pass.draw_indexed(range.clone(), 0, 0..1);
+                        }
+                    }
+                } else {
+                    pass.draw_indexed(0..mesh.solid_indices, 0, 0..1);
+                }
             }
             if mesh.opaque_indices > mesh.solid_indices {
                 pass.set_pipeline(self.cutout_pipeline());
-                pass.draw_indexed(mesh.solid_indices..mesh.opaque_indices, 0, 0..1);
+                if let Some(p) = view.filter(|_| mesh.has_orbit_buckets) {
+                    let vis = p.visible_buckets();
+                    for (b, range) in mesh.cutout_buckets.iter().enumerate() {
+                        if vis[b] && !range.is_empty() {
+                            pass.draw_indexed(range.clone(), 0, 0..1);
+                        }
+                    }
+                } else {
+                    pass.draw_indexed(mesh.solid_indices..mesh.opaque_indices, 0, 0..1);
+                }
             }
-            if mesh.indices.len() as u32 > mesh.opaque_indices {
+            let blend_end = match view {
+                Some(p) => mesh.opaque_indices + p.glass_indices.len() as u32,
+                None => mesh.indices.len() as u32,
+            };
+            if blend_end > mesh.opaque_indices {
                 pass.set_pipeline(self.blend_pipeline());
-                pass.draw_indexed(mesh.opaque_indices..mesh.indices.len() as u32, 0, 0..1);
+                pass.draw_indexed(mesh.opaque_indices..blend_end, 0, 0..1);
             }
         }
 

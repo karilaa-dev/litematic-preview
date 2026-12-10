@@ -224,8 +224,11 @@ impl IThumbnailProvider_Impl for Object<Thumbnail, 2> {
                 .get_or_init(|| read_stream(&stream, &cancel))
                 .as_ref()
                 .map_err(|e| Error::from_hresult(e.code()))?;
+            // Cap extracted thumbnails at 256px: matches Explorer's largest icon tier
+            // and avoids Windows 11 premultiplying RGB to black when downscaling a
+            // larger cached tier (768/1280) into thumbcache_256.db.
             let image = engine()
-                .render(bytes, cx.min(2048), Quality::Fast, &cancel)
+                .render(bytes, cx.min(256), Quality::Fast, &cancel)
                 .map_err(|_| Error::from_hresult(E_FAIL))?;
             bitmap::thumbnail(&image)
         })
@@ -398,6 +401,116 @@ mod tests {
                     DispatchMessageW(&msg);
                 }
                 std::thread::sleep(Duration::from_millis(1));
+            }
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn static_messages_do_not_trigger_direct_static_repaints() {
+        use std::sync::atomic::AtomicUsize;
+        use windows::Win32::System::Ole::IOleWindow;
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+
+        unsafe extern "system" fn count_ctlcolor(
+            hwnd: HWND,
+            msg: u32,
+            w: WPARAM,
+            l: LPARAM,
+            id: usize,
+            data: usize,
+        ) -> LRESULT {
+            if msg == WM_CTLCOLORSTATIC {
+                (*(data as *const AtomicUsize)).fetch_add(1, SeqCst);
+            } else if msg == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(count_ctlcolor), id);
+            }
+            DefSubclassProc(hwnd, msg, w, l)
+        }
+
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let ctlcolor_hits = AtomicUsize::new(0);
+            let host = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Test host"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                240,
+                120,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(SetWindowSubclass(
+                host,
+                Some(count_ctlcolor),
+                7,
+                (&raw const ctlcolor_hits) as usize,
+            )
+            .as_bool());
+
+            let stream: IStream = ChunkStream(
+                Default::default(),
+                windows::Win32::System::Threading::GetCurrentThreadId(),
+            )
+            .into();
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 240,
+                bottom: 120,
+            };
+            let source = Object::create(preview::Preview::default())
+                .cast::<IInitializeWithStream>()
+                .unwrap();
+            source.Initialize(&stream, 0).unwrap();
+            let preview = source.cast::<IPreviewHandler>().unwrap();
+            preview.SetWindow(host, &rect).unwrap();
+            preview.DoPreview().unwrap();
+            let child = preview.cast::<IOleWindow>().unwrap().GetWindow().unwrap();
+
+            ctlcolor_hits.store(0, SeqCst);
+            SetWindowTextW(child, w!("Interactive schematic preview")).unwrap();
+            let _ = EnableWindow(child, false);
+            let _ = EnableWindow(child, true);
+            SendMessageW(
+                child,
+                WM_UPDATEUISTATE,
+                Some(WPARAM(
+                    ((UISF_HIDEFOCUS | UISF_HIDEACCEL) << 16) as usize | UIS_SET as usize,
+                )),
+                None,
+            );
+            assert_eq!(
+                ctlcolor_hits.load(SeqCst),
+                0,
+                "underlying STATIC WndProc must never direct-paint over the preview pane"
+            );
+
+            let mut buf = [0u16; 64];
+            let len = GetWindowTextW(child, &mut buf) as usize;
+            assert_eq!(
+                String::from_utf16_lossy(&buf[..len]),
+                "Interactive schematic preview"
+            );
+
+            preview.Unload().unwrap();
+            drop((preview, stream, source));
+            DestroyWindow(host).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while LIVE.load(SeqCst) != 0 {
+                assert!(std::time::Instant::now() < deadline);
+                let mut msg = MSG::default();
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
             CoUninitialize();
         }

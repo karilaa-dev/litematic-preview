@@ -27,6 +27,9 @@ fn line(names: &[&str]) -> Scene {
             name: "line".into(),
             min: [0; 3],
             size: [names.len() as u32, 1, 1],
+            raw_size: [names.len() as u32, 1, 1],
+            scale: 1,
+            raw_blocks: None,
             blocks: Blocks::U8((1..=names.len() as u8).collect()),
         }],
     }
@@ -99,11 +102,15 @@ fn tapered_build_fills_and_centers_both_render_profiles() {
     // A broad foundation and a corner spire leave most upper corners empty.
     let base = &mut scene.regions[0];
     base.size = [19, 1, 19];
+    base.raw_size = [19, 1, 19];
     base.blocks = Blocks::U8(vec![1; 19 * 19]);
     scene.regions.push(Region {
         name: "spire".into(),
         min: [18, 1, 18],
         size: [1, 31, 1],
+        raw_size: [1, 31, 1],
+        scale: 1,
+        raw_blocks: None,
         blocks: Blocks::U8(vec![1; 31]),
     });
     let renderer = cpu(Assets::fallback());
@@ -136,12 +143,18 @@ fn far_regions_and_a_later_air_override_do_not_fill_the_world_between_them() {
         name: "far".into(),
         min: [29_999_999; 3],
         size: [1; 3],
+        raw_size: [1; 3],
+        scale: 1,
+        raw_blocks: None,
         blocks: Blocks::U8(vec![1]),
     });
     s.regions.push(Region {
         name: "replace".into(),
         min: [0; 3],
         size: [1; 3],
+        raw_size: [1; 3],
+        scale: 1,
+        raw_blocks: None,
         blocks: Blocks::U8(vec![0]),
     });
     let r = cpu(Assets::fallback());
@@ -224,6 +237,7 @@ fn prepared_multipart_rotated_parent_with_translucent_texture() {
     let mut padded = line(&["demo:demo", "minecraft:oak_stairs", "minecraft:glass"]);
     padded.palette = compact.palette.clone();
     padded.regions[0].size = [100, 50, 100];
+    padded.regions[0].raw_size = [100, 50, 100];
     let mut padded_blocks = vec![0u8; 500_000];
     padded_blocks[251_037..251_040].copy_from_slice(&[1, 2, 3]);
     padded.regions[0].blocks = Blocks::U8(padded_blocks);
@@ -341,6 +355,9 @@ fn both_triangles_of_a_translucent_quad_cover_each_pixel_once() {
         indices: vec![0, 1, 2, 0, 2, 3],
         solid_indices: 0,
         opaque_indices: 0,
+        solid_buckets: mesh::empty_buckets(),
+        cutout_buckets: mesh::empty_buckets(),
+        has_orbit_buckets: false,
     };
     let pixels = raster::draw(&mesh, &assets, 16, &AtomicBool::new(false)).unwrap();
     assert!(pixels
@@ -438,6 +455,7 @@ fn orbit_exposes_occluded_blocks_and_preserves_rectangular_viewport() {
     let mut scene = line(&["minecraft:blue_wool", "minecraft:red_wool"]);
     let region = &mut scene.regions[0];
     region.size = [2; 3];
+    region.raw_size = [2; 3];
     region.blocks = Blocks::U8(vec![1, 0, 0, 0, 0, 0, 0, 2]);
     let mesh = renderer.orbit_mesh(&scene, &cancel).unwrap();
     assert_eq!(mesh.mesh.indices.len(), 12 * 6);
@@ -567,6 +585,7 @@ fn sealed_shell(n: u32, inner: bool) -> Scene {
         }
     }
     scene.regions[0].size = [n; 3];
+    scene.regions[0].raw_size = [n; 3];
     scene.regions[0].blocks = Blocks::U8(blocks);
     scene
 }
@@ -609,6 +628,7 @@ fn thumbnail_occlusion_drops_sealed_interiors_and_matches_the_unculled_view() {
         })
         .collect();
     scene.regions[0].size = [n; 3];
+    scene.regions[0].raw_size = [n; 3];
     scene.regions[0].blocks = Blocks::U8(blocks);
     let size = 160;
     let fixed = r
@@ -647,4 +667,117 @@ fn thumbnail_occlusion_drops_sealed_interiors_and_matches_the_unculled_view() {
         differing * 200 < (size * size) as usize,
         "{differing} pixels differ"
     );
+}
+
+#[test]
+fn pre_downsampled_region_renders_isometric_and_orbit_views() {
+    let r = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    let mut scene = line(&["minecraft:stone", "minecraft:gold_block"]);
+    let reg = &mut scene.regions[0];
+    reg.min = [-10, 0, 5];
+    reg.raw_size = [17, 9, 13];
+    reg.scale = 4;
+    reg.size = [5, 3, 4]; // ceil([17, 9, 13] / 4)
+    reg.raw_blocks = Some(500);
+    let mut blocks = vec![0u8; 5 * 3 * 4];
+    blocks[0] = 1;
+    blocks[5 * 3 * 4 - 1] = 2;
+    reg.blocks = Blocks::U8(blocks);
+
+    let iso_mesh = r.mesh(&scene, Quality::Detailed, &cancel).unwrap();
+    assert!(!iso_mesh.vertices.is_empty());
+    let iso_img = r
+        .render(&iso_mesh, 128, Quality::Detailed, &cancel)
+        .unwrap();
+    assert!(iso_img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+
+    let orbit = r.orbit_mesh(&scene, &cancel).unwrap();
+    let view = r
+        .render_view(
+            &orbit,
+            Camera::default(),
+            [128, 128],
+            Quality::Detailed,
+            &cancel,
+        )
+        .unwrap();
+    assert!(view.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+}
+
+#[test]
+fn adjacent_water_and_glass_cull_internal_faces_and_fused_orbit_matches_software_mesh() {
+    let r = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    // Two adjacent water blocks share an internal face that should be culled.
+    let water2 = line(&["minecraft:water", "minecraft:water"]);
+    let water1 = line(&["minecraft:water"]);
+    let q1 = r.orbit_mesh(&water1, &cancel).unwrap().mesh.indices.len() / 6;
+    let q2 = r.orbit_mesh(&water2, &cancel).unwrap().mesh.indices.len() / 6;
+    assert_eq!(q1, 6);
+    assert_eq!(q2, 10, "internal water-water face should be culled");
+
+    // Fused parallel projection + axis-bucket culling must match software_mesh bit-for-bit.
+    let scene = line(&[
+        "minecraft:red_wool",
+        "minecraft:glass",
+        "minecraft:oak_stairs",
+        "minecraft:water",
+    ]);
+    let orbit = r.orbit_mesh(&scene, &cancel).unwrap();
+    let mut camera = Camera::default();
+    for step in 0..4 {
+        camera.orbit(83. * step as f32, -27. * step as f32);
+        let size = [127, 93];
+        let proj = orbit.project(camera, size);
+        let fused = raster::draw_resolved_view(
+            &orbit.mesh,
+            Some(&proj),
+            &r.assets,
+            &r.pool,
+            size,
+            2,
+            &cancel,
+        )
+        .unwrap();
+        let sw = proj.software_mesh(&orbit.mesh, &cancel).unwrap();
+        let reference = raster::draw_resolved(&sw, &r.assets, &r.pool, size, 2, &cancel).unwrap();
+        assert_eq!(fused, reference, "mismatch on orbit step {step}");
+    }
+}
+
+#[test]
+fn fast_thumbnails_flatten_solid_textures_while_detailed_and_orbit_keep_uvs() {
+    let assets = Assets::default_pack().unwrap();
+    let r = cpu(assets);
+    let cancel = AtomicBool::new(false);
+    let scene = line(&["minecraft:cobblestone"]);
+    let fast = r.mesh(&scene, Quality::Fast, &cancel).unwrap();
+    let detailed = r.mesh(&scene, Quality::Detailed, &cancel).unwrap();
+    let orbit = r.orbit_mesh(&scene, &cancel).unwrap();
+
+    // Every vertex in a Fast flat-color thumbnail of cobblestone samples tile 0's center.
+    let flat_uv = r.assets.uv(0, [8.0, 8.0]);
+    assert!(fast
+        .vertices
+        .iter()
+        .all(|v| (v.uv[0] - flat_uv[0]).abs() < 1e-6 && (v.uv[1] - flat_uv[1]).abs() < 1e-6));
+
+    // When a real texture pack is embedded, Detailed and Orbit preserve full tile UVs.
+    #[cfg(litematic_embedded_assets)]
+    {
+        assert!(detailed
+            .vertices
+            .iter()
+            .any(|v| (v.uv[0] - flat_uv[0]).abs() > 1e-4 || (v.uv[1] - flat_uv[1]).abs() > 1e-4));
+        assert!(orbit
+            .mesh
+            .vertices
+            .iter()
+            .any(|v| (v.uv[0] - flat_uv[0]).abs() > 1e-4 || (v.uv[1] - flat_uv[1]).abs() > 1e-4));
+    }
+    #[cfg(not(litematic_embedded_assets))]
+    {
+        let _ = (detailed, orbit);
+    }
 }

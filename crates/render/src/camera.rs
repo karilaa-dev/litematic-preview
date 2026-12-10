@@ -58,14 +58,31 @@ pub struct OrbitMesh {
     target: Vec3,
     fit_span: Vec2,
     depth_span: f32,
-    // A face's mean depth determines its place in the translucent draw pass.
-    glass: Vec<(Vec3, u32)>,
+    // A face's mean depth and outward normal determine visibility and sort order in the blend pass.
+    glass: Vec<(Vec3, Vec3, u32)>,
 }
 
 pub(crate) struct Projection {
     pub transform: Mat4,
+    pub eye: Vec3,
     pub mesh_id: u64,
     pub glass_indices: Vec<u32>,
+}
+
+impl Projection {
+    #[inline]
+    pub(crate) fn visible_buckets(&self) -> [bool; 7] {
+        const EPS: f32 = 1e-6;
+        [
+            self.eye.x > EPS,
+            self.eye.x < -EPS,
+            self.eye.y > EPS,
+            self.eye.y < -EPS,
+            self.eye.z > EPS,
+            self.eye.z < -EPS,
+            true,
+        ]
+    }
 }
 
 impl OrbitMesh {
@@ -94,11 +111,13 @@ impl OrbitMesh {
             .0
             .iter()
             .map(|q| {
-                let base = q[0] as usize;
-                let center = (Vec3::from(mesh.vertices[base].p)
-                    + Vec3::from(mesh.vertices[base + 2].p))
-                    * 0.5;
-                (center, q[0])
+                let b0 = q[0] as usize;
+                let p0 = Vec3::from(mesh.vertices[b0].p);
+                let p1 = Vec3::from(mesh.vertices[q[1] as usize].p);
+                let p2 = Vec3::from(mesh.vertices[q[2] as usize].p);
+                let center = (p0 + p2) * 0.5;
+                let normal = (p1 - p0).cross(p2 - p0);
+                (center, normal, q[0])
             })
             .collect();
         Ok(Self {
@@ -128,7 +147,8 @@ impl OrbitMesh {
         let mut sorted: Vec<_> = self
             .glass
             .iter()
-            .map(|&(center, base)| (center.dot(eye), base))
+            .filter(|&&(_, normal, _)| normal.dot(eye) > 0.)
+            .map(|&(center, _, base)| (center.dot(eye), base))
             .collect();
         sorted.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut glass_indices = Vec::with_capacity(6 * sorted.len());
@@ -137,6 +157,7 @@ impl OrbitMesh {
         }
         Projection {
             transform,
+            eye,
             mesh_id: self.id,
             glass_indices,
         }
@@ -146,6 +167,7 @@ impl OrbitMesh {
 impl Projection {
     /// The software rasterizer consumes clip-space vertices. Match the GPU's
     /// back-face culling before binning quads, including in the glass pass.
+    #[cfg(test)]
     pub(crate) fn software_mesh(&self, mesh: &Mesh, cancel: &AtomicBool) -> Result<Mesh> {
         let mut vertices = Vec::with_capacity(mesh.vertices.len());
         for chunk in mesh.vertices.chunks(4096) {
@@ -178,6 +200,9 @@ impl Projection {
             indices,
             solid_indices,
             opaque_indices,
+            solid_buckets: crate::mesh::empty_buckets(),
+            cutout_buckets: crate::mesh::empty_buckets(),
+            has_orbit_buckets: false,
         })
     }
 }

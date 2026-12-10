@@ -214,15 +214,160 @@ fn signed_y_and_z_keep_the_litematica_storage_axes() {
 #[test]
 fn highly_compressible_input_cannot_expand_past_budget() {
     use litematic_core::MAX_EXPANDED_BYTES;
+    // Valid NBT stream exceeding FAST_INFLATE_BYTES (32 MiB) that then declares
+    // a TAG_Byte_Array exceeding MAX_EXPANDED_BYTES must be rejected cleanly.
     let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
-    let chunk = [0; 64 * 1024];
-    for _ in 0..(MAX_EXPANDED_BYTES / chunk.len()) {
+    // Root compound "", first field: TAG_Byte_Array "Pad" of 33 MiB zeros,
+    // second field: TAG_Byte_Array "Bomb" declaring MAX_EXPANDED_BYTES bytes.
+    let pad_len: usize = 33 * 1024 * 1024;
+    gz.write_all(&[10, 0, 0, 7, 0, 3]).unwrap();
+    gz.write_all(b"Pad").unwrap();
+    gz.write_all(&(pad_len as i32).to_be_bytes()).unwrap();
+    let chunk = [0u8; 64 * 1024];
+    for _ in 0..(pad_len / chunk.len()) {
         gz.write_all(&chunk).unwrap();
     }
-    gz.write_all(&[1]).unwrap();
+    gz.write_all(&[7, 0, 4]).unwrap();
+    gz.write_all(b"Bomb").unwrap();
+    gz.write_all(&(MAX_EXPANDED_BYTES as i32).to_be_bytes())
+        .unwrap();
     let payload = gz.finish().unwrap();
     let err = parse(&payload, &RUN).unwrap_err().to_string();
     assert!(err.contains("expanded schematic"), "{err}");
+}
+
+#[test]
+fn large_litematic_downsamples_on_the_fly_and_preserves_stats() {
+    // 256 x 256 x 260 = 17,039,360 cells (> MAX_CELLS = 16,777,216) at 2 bits/block
+    // (~4.26 MiB expanded -> fast path + on-the-fly downsampling).
+    let (sx, sy, sz) = (256usize, 256usize, 260usize);
+    let volume = sx * sy * sz;
+    let mut words = vec![0i64; (volume * 2).div_ceil(64)];
+    // Place stone (local index 1) at (0,0,0), (1,1,1), and (255,255,259).
+    let set = |words: &mut [i64], x: usize, y: usize, z: usize, val: u64| {
+        let idx = (y * sz + z) * sx + x;
+        let bit = idx * 2;
+        words[bit / 64] |= (val << (bit % 64)) as i64;
+    };
+    set(&mut words, 0, 0, 0, 1);
+    set(&mut words, 1, 1, 1, 2); // higher (x+y+z) inside same 2x2x2 cell wins!
+    set(&mut words, sx - 1, sy - 1, sz - 1, 1);
+
+    let r = nbt!({
+        "Position": {"x": 10, "y": -5, "z": 20},
+        "Size": {"x": sx as i32, "y": sy as i32, "z": sz as i32},
+        "BlockStatePalette": [
+            {"Name": "minecraft:air"},
+            {"Name": "minecraft:stone"},
+            {"Name": "minecraft:gold_block"}
+        ],
+        "BlockStates": LongArray::new(words)
+    });
+    let scene = parse(&emit(&file(nbt!({"Big": r}))), &RUN).unwrap();
+    assert_eq!(scene.regions.len(), 1);
+    let reg = &scene.regions[0];
+    assert_eq!(reg.scale, 2);
+    assert_eq!(reg.raw_size, [256, 256, 260]);
+    assert_eq!(reg.size, [128, 128, 130]);
+    assert_eq!(reg.raw_blocks, Some(3));
+    assert_eq!(scene.stats().blocks, 3);
+    assert_eq!(scene.stats().size, [256, 256, 260]);
+    assert_eq!(
+        scene.palette[scene.block_at([10, -5, 20]) as usize].name,
+        "minecraft:gold_block"
+    );
+    assert_eq!(
+        scene.palette[scene.block_at([10 + 255, -5 + 255, 20 + 259]) as usize].name,
+        "minecraft:stone"
+    );
+}
+
+#[test]
+fn oversized_expanded_litematic_streams_without_buffering_full_nbt() {
+    // 512 x 256 x 256 = 33,554,432 cells at 9 bits/block (~37.75 MiB expanded > 32 MiB)
+    // exercises the 2-pass streaming reader.
+    let (sx, sy, sz) = (512usize, 256usize, 256usize);
+    let volume = sx * sy * sz;
+    let width = 9usize;
+    let word_count = (volume * width).div_ceil(64);
+    let mut palette_entries = Vec::with_capacity(260);
+    palette_entries.push(nbt!({"Name": "minecraft:air"}));
+    for i in 1..260 {
+        palette_entries.push(nbt!({"Name": format!("mod:block_{i}")}));
+    }
+    // Build raw NBT bytes directly (faster than fastnbt::to_bytes for 38 MiB).
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    let write_str = |w: &mut GzEncoder<Vec<u8>>, s: &str| {
+        w.write_all(&(s.len() as u16).to_be_bytes()).unwrap();
+        w.write_all(s.as_bytes()).unwrap();
+    };
+    gz.write_all(&[10, 0, 0]).unwrap();
+    gz.write_all(&[3]).unwrap();
+    write_str(&mut gz, "Version");
+    gz.write_all(&7i32.to_be_bytes()).unwrap();
+    gz.write_all(&[3]).unwrap();
+    write_str(&mut gz, "MinecraftDataVersion");
+    gz.write_all(&3955i32.to_be_bytes()).unwrap();
+    gz.write_all(&[10]).unwrap();
+    write_str(&mut gz, "Regions");
+    gz.write_all(&[10]).unwrap();
+    write_str(&mut gz, "Huge");
+    // Put BlockStates FIRST (matching real Litematica files!)
+    gz.write_all(&[12]).unwrap();
+    write_str(&mut gz, "BlockStates");
+    gz.write_all(&(word_count as i32).to_be_bytes()).unwrap();
+    // Word 0 has palette index 1 at voxel 0, rest are air (0).
+    gz.write_all(&1i64.to_be_bytes()).unwrap();
+    let zero_chunk = [0u8; 64 * 1024];
+    let mut remaining_bytes = (word_count - 1) * 8;
+    while remaining_bytes > 0 {
+        let n = remaining_bytes.min(zero_chunk.len());
+        gz.write_all(&zero_chunk[..n]).unwrap();
+        remaining_bytes -= n;
+    }
+    // Position & Size
+    for (name, vals) in [
+        ("Position", [0i32, 0, 0]),
+        ("Size", [sx as i32, sy as i32, sz as i32]),
+    ] {
+        gz.write_all(&[10]).unwrap();
+        write_str(&mut gz, name);
+        for (axis, v) in [("x", vals[0]), ("y", vals[1]), ("z", vals[2])] {
+            gz.write_all(&[3]).unwrap();
+            write_str(&mut gz, axis);
+            gz.write_all(&v.to_be_bytes()).unwrap();
+        }
+        gz.write_all(&[0]).unwrap();
+    }
+    // BlockStatePalette (260 entries -> U16)
+    gz.write_all(&[9]).unwrap();
+    write_str(&mut gz, "BlockStatePalette");
+    gz.write_all(&[10]).unwrap();
+    gz.write_all(&(260i32).to_be_bytes()).unwrap();
+    for i in 0..260 {
+        gz.write_all(&[8]).unwrap();
+        write_str(&mut gz, "Name");
+        if i == 0 {
+            write_str(&mut gz, "minecraft:air");
+        } else {
+            write_str(&mut gz, &format!("mod:block_{i}"));
+        }
+        gz.write_all(&[0]).unwrap();
+    }
+    // Close Huge, Regions, Root
+    gz.write_all(&[0, 0, 0]).unwrap();
+    let payload = gz.finish().unwrap();
+
+    let scene = parse(&payload, &RUN).unwrap();
+    let reg = &scene.regions[0];
+    assert!(reg.scale >= 2);
+    assert_eq!(reg.raw_size, [512, 256, 256]);
+    assert_eq!(scene.stats().blocks, 1);
+    assert_eq!(scene.stats().size, [512, 256, 256]);
+    assert_eq!(
+        scene.palette[scene.block_at([0, 0, 0]) as usize].name,
+        "mod:block_1"
+    );
 }
 
 #[test]
@@ -284,6 +429,9 @@ fn stats_count_non_air_blocks_with_region_overrides() {
                 name: "A".into(),
                 min: [0, 0, 0],
                 size: [2, 2, 2],
+                raw_size: [2, 2, 2],
+                scale: 1,
+                raw_blocks: None,
                 blocks: Blocks::U8(vec![1; 8]),
             },
             // Later region overlaps [1, 0, 0] with air and adds [2, 0, 0] as stone.
@@ -291,6 +439,9 @@ fn stats_count_non_air_blocks_with_region_overrides() {
                 name: "B".into(),
                 min: [1, 0, 0],
                 size: [2, 1, 1],
+                raw_size: [2, 1, 1],
+                scale: 1,
+                raw_blocks: None,
                 blocks: Blocks::U8(vec![0, 1]),
             },
         ],

@@ -1,5 +1,5 @@
 use super::*;
-use crate::bitmap::{backdrop, draw_pill, format_stats, info, Frame, LABEL_COLOR};
+use crate::bitmap::{backdrop_into, draw_pill, format_stats, info, Frame, LABEL_COLOR};
 use crate::worker::{self, Request, View};
 use litematic_engine::Camera;
 use std::rc::Rc;
@@ -224,6 +224,25 @@ enum Drag {
     Pan,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Loading,
+    Quick,
+    Interactive,
+    Unavailable,
+}
+
+impl Status {
+    fn title(self) -> PCWSTR {
+        match self {
+            Self::Loading => w!("Litematic Preview"),
+            Self::Quick => w!("Quick schematic preview"),
+            Self::Interactive => w!("Interactive schematic preview"),
+            Self::Unavailable => w!("Preview unavailable"),
+        }
+    }
+}
+
 /// Monotonic frame sequence (0 for empty/loading/error), client width/height, and optional HUD pill rect.
 type CanvasKey = (u64, i32, i32, Option<[i32; 4]>);
 
@@ -240,6 +259,7 @@ struct Pane {
     frame_id: Cell<u64>,
     /// Composited client-area pixels, keyed by frame sequence and client size.
     canvas: RefCell<Option<(CanvasKey, Vec<u8>)>>,
+    status: Cell<Status>,
     interactive: Cell<bool>,
     failed: Cell<bool>,
     _lease: Lease,
@@ -285,6 +305,7 @@ impl Pane {
                 image: RefCell::default(),
                 frame_id: Cell::new(0),
                 canvas: RefCell::default(),
+                status: Cell::new(Status::Loading),
                 interactive: Cell::new(false),
                 failed: Cell::new(false),
                 _lease: Lease::default(),
@@ -339,6 +360,14 @@ impl Pane {
         Ok(())
     }
 
+    fn set_status(&self, hwnd: HWND, status: Status) {
+        if self.status.replace(status) != status {
+            unsafe {
+                let _ = SetWindowTextW(hwnd, status.title());
+            }
+        }
+    }
+
     fn tick(&self) {
         let hwnd = self.hwnd.get();
         if self.request.cancel.load(SeqCst) {
@@ -374,15 +403,15 @@ impl Pane {
             self.image.replace(Some(Rc::new(frame)));
             self.frame_id.set(self.frame_id.get() + 1);
             self.interactive.set(!quick);
+            self.set_status(
+                hwnd,
+                if quick {
+                    Status::Quick
+                } else {
+                    Status::Interactive
+                },
+            );
             unsafe {
-                let _ = SetWindowTextW(
-                    hwnd,
-                    if quick {
-                        w!("Quick schematic preview")
-                    } else {
-                        w!("Interactive schematic preview")
-                    },
-                );
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 let _ = UpdateWindow(hwnd);
             }
@@ -400,7 +429,7 @@ impl Pane {
                 let _ = KillTimer(Some(hwnd), TIMER);
                 self.timer.set(false);
                 if self.failed.get() {
-                    let _ = SetWindowTextW(hwnd, w!("Preview unavailable"));
+                    self.set_status(hwnd, Status::Unavailable);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
@@ -545,7 +574,8 @@ impl Pane {
                 let (w, h) = (w.min(cw), h.min(ch));
                 (&**i, [(cw - w) / 2, (ch - h) / 2, w, h])
             });
-            let mut buf = backdrop(cw, ch, placed);
+            let mut buf = canvas.take().map_or_else(Vec::new, |(_, b)| b);
+            backdrop_into(&mut buf, cw, ch, placed);
             if let Some(pr) = pill_rect {
                 draw_pill(&mut buf, cw, ch, pr, (7.0 * scale) as f32);
             }
@@ -657,6 +687,7 @@ unsafe extern "system" fn proc(
     Rc::increment_strong_count(raw);
     let pane = Rc::from_raw(raw);
     match msg {
+        WM_DESTROY => DefSubclassProc(hwnd, msg, w, l),
         WM_NCDESTROY => {
             pane.request.cancel.store(true, SeqCst);
             pane.hwnd.set(HWND::default());
@@ -708,7 +739,7 @@ unsafe extern "system" fn proc(
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             pane.end_drag();
-            DefSubclassProc(hwnd, msg, w, l)
+            DefWindowProcW(hwnd, msg, w, l)
         }
         WM_MOUSEWHEEL => {
             let steps = (w.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32;
@@ -737,7 +768,10 @@ unsafe extern "system" fn proc(
             let _ = EndPaint(hwnd, &paint);
             LRESULT(0)
         }
-        _ => DefSubclassProc(hwnd, msg, w, l),
+        // Bypass the underlying STATIC control's WndProc so messages like
+        // WM_SETTEXT, WM_ENABLE, WM_SETFONT, and WM_UPDATEUISTATE cannot
+        // directly repaint the window text via GetDC over the rendered frame.
+        _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
 

@@ -130,7 +130,7 @@ fn run(job: &Work) {
             return;
         };
         let [w, h] = job.view.size;
-        if let Ok(image) = engine.quick(&bytes, w.max(h).min(256), &req.cancel) {
+        if let Ok(image) = engine.quick(&bytes, w.max(h).clamp(256, 512), &req.cancel) {
             if !req.cancel.load(SeqCst) {
                 let frame = Frame::new(&image).ok();
                 req.mailbox.lock().unwrap_or_else(|e| e.into_inner()).quick = frame;
