@@ -705,6 +705,8 @@ pub(crate) fn base_color(name: &str) -> [u8; 4] {
         ("gold", [238, 195, 66]),
         ("quartz", [226, 220, 201]),
         ("snow", [230, 241, 242]),
+        ("calcite", [223, 224, 220]),
+        ("ice", [146, 184, 252]),
         ("deepslate", [87, 87, 96]),
         ("blackstone", [65, 58, 68]),
         ("stone", [139, 140, 141]),
@@ -722,7 +724,7 @@ pub(crate) fn base_color(name: &str) -> [u8; 4] {
             *r,
             *g,
             *b,
-            if n.contains("glass") || n == "water" {
+            if n.contains("glass") || matches!(n, "water" | "ice" | "frosted_ice" | "brittle_ice") {
                 140
             } else {
                 255

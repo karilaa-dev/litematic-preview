@@ -183,10 +183,10 @@ fn prepare_model(model: &Model, assets: &Assets, mode: MeshMode) -> PreparedMode
             let (avg, opaque) = assets.tile_average(face.tile);
             let flatten = match alpha {
                 Alpha::Solid | Alpha::Blend => true,
-                // Keep cutout silhouettes for sparse sprites (flowers, glass frames,
-                // iron bars, grass-block side overlays), but flatten dense cutout blocks
-                // like leaves so small thumbnails stay clean instead of grainy.
-                Alpha::Cutout => opaque >= 140,
+                // Keep cutout silhouettes for sprite models (flowers, icicles, crystals)
+                // and sparse cube textures (glass frames, grass-block side overlays), but
+                // flatten dense cutout cubes like leaves so thumbnails stay clean.
+                Alpha::Cutout => model.full_cube && opaque >= 140,
             };
             if flatten {
                 let mut color = face.color;
@@ -290,25 +290,25 @@ fn prepare_model(model: &Model, assets: &Assets, mode: MeshMode) -> PreparedMode
     }
 }
 
-fn self_cull_group(spec: &litematic_core::BlockState, m: &Model, id: u32) -> u32 {
+/// Full-cube translucent blocks hide faces shared with the same block, whatever
+/// its state, like vanilla: water of any level, or ice of any age.
+fn self_culls(spec: &litematic_core::BlockState, m: &Model) -> bool {
     if m.opaque_cube || !m.full_cube {
-        return 0;
+        return false;
     }
     let name = spec.name.rsplit(':').next().unwrap_or(&spec.name);
-    if name == "water" {
-        return 1;
-    }
-    if name == "glass"
-        || name == "tinted_glass"
-        || name.ends_with("_stained_glass")
-        || name == "ice"
-        || name == "slime_block"
-        || name == "honey_block"
-        || name == "nether_portal"
-    {
-        return id + 2;
-    }
-    0
+    matches!(
+        name,
+        "water"
+            | "glass"
+            | "tinted_glass"
+            | "ice"
+            | "frosted_ice"
+            | "brittle_ice"
+            | "slime_block"
+            | "honey_block"
+            | "nether_portal"
+    ) || name.ends_with("_stained_glass")
 }
 
 struct ResolvedPalette {
@@ -328,6 +328,7 @@ fn resolve_palette(
     let mut models: Vec<Option<PreparedModel>> = (0..n).map(|_| None).collect();
     let mut opaque = vec![false; n];
     let mut cull_group = vec![0u32; n];
+    let mut groups: HashMap<&str, u32> = HashMap::new();
     let mut model_quads = 0usize;
     for &id in used_order {
         let idx = id as usize;
@@ -346,7 +347,10 @@ fn resolve_palette(
         };
         model_quads += m.faces.len();
         opaque[idx] = m.opaque_cube;
-        cull_group[idx] = self_cull_group(spec, &m, id);
+        if self_culls(spec, &m) {
+            let next = groups.len() as u32 + 1;
+            cull_group[idx] = *groups.entry(spec.name.as_str()).or_insert(next);
+        }
         models[idx] = Some(prepare_model(&m, assets, mode));
     }
     Ok(ResolvedPalette {

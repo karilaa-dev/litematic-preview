@@ -21,7 +21,7 @@ use std::{
 
 pub const MAX_SIDE: u32 = 2048;
 pub const MAX_INPUT: usize = litematic_core::MAX_COMPRESSED_BYTES;
-const RENDER_VERSION: &str = concat!("isometric-7/", env!("CARGO_PKG_VERSION"));
+const RENDER_VERSION: &str = concat!("isometric-8/", env!("CARGO_PKG_VERSION"));
 
 pub fn asset_path() -> PathBuf {
     let base = env::var_os("LOCALAPPDATA")
