@@ -461,3 +461,49 @@ fn stats_count_non_air_blocks_with_region_overrides() {
         }
     );
 }
+
+#[test]
+fn streamed_palette_entry_with_oversized_properties_is_rejected() {
+    // One palette entry carrying ~9 MiB of property strings, in a file large
+    // enough (>32 MiB expanded) to take the streaming reader.
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    let write_str = |w: &mut GzEncoder<Vec<u8>>, s: &[u8]| {
+        w.write_all(&(s.len() as u16).to_be_bytes()).unwrap();
+        w.write_all(s).unwrap();
+    };
+    gz.write_all(&[10, 0, 0, 3]).unwrap();
+    write_str(&mut gz, b"Version");
+    gz.write_all(&7i32.to_be_bytes()).unwrap();
+    gz.write_all(&[10]).unwrap();
+    write_str(&mut gz, b"Regions");
+    gz.write_all(&[10]).unwrap();
+    write_str(&mut gz, b"Big");
+    gz.write_all(&[9]).unwrap();
+    write_str(&mut gz, b"BlockStatePalette");
+    gz.write_all(&[10]).unwrap();
+    gz.write_all(&1i32.to_be_bytes()).unwrap();
+    gz.write_all(&[8]).unwrap();
+    write_str(&mut gz, b"Name");
+    write_str(&mut gz, b"minecraft:stone");
+    gz.write_all(&[10]).unwrap();
+    write_str(&mut gz, b"Properties");
+    let value = vec![b'v'; 60_000];
+    for i in 0..160 {
+        gz.write_all(&[8]).unwrap();
+        write_str(&mut gz, format!("p{i}").as_bytes());
+        write_str(&mut gz, &value);
+    }
+    gz.write_all(&[0, 0]).unwrap();
+    gz.write_all(&[12]).unwrap();
+    write_str(&mut gz, b"BlockStates");
+    let words = 3 * 1024 * 1024;
+    gz.write_all(&(words as i32).to_be_bytes()).unwrap();
+    let zeros = [0u8; 64 * 1024];
+    for _ in 0..(words * 8 / zeros.len()) {
+        gz.write_all(&zeros).unwrap();
+    }
+    gz.write_all(&[0, 0, 0]).unwrap();
+    let payload = gz.finish().unwrap();
+    let err = parse(&payload, &RUN).unwrap_err().to_string();
+    assert!(err.contains("palette data exceeds 8 MiB"), "{err}");
+}

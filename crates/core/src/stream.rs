@@ -727,8 +727,18 @@ fn read_palette_entry(
     s: &mut GzStream<'_, '_>,
     depth: usize,
     nodes: &mut usize,
+    byte_limit: usize,
 ) -> Result<BlockState> {
     ensure!(depth <= MAX_DEPTH, "NBT nesting exceeds limit");
+    // Retained strings are checked as they are read, so a single oversized entry
+    // fails before it can allocate past the aggregate palette budget.
+    let budget = |s: &GzStream<'_, '_>| -> Result<()> {
+        ensure!(
+            s.offset <= byte_limit,
+            "aggregate palette data exceeds 8 MiB"
+        );
+        Ok(())
+    };
     let mut name: Option<String> = None;
     let mut properties = BTreeMap::new();
     loop {
@@ -742,6 +752,7 @@ fn read_palette_entry(
                 *nodes += 1;
                 ensure!(*nodes <= MAX_NODES, "NBT tag count exceeds limit");
                 let raw = s.string_bytes()?;
+                budget(s)?;
                 name = Some(java_string(raw, "block name")?);
             }
             (b"Properties", 10) => {
@@ -758,6 +769,7 @@ fn read_palette_entry(
                         *nodes += 1;
                         ensure!(*nodes <= MAX_NODES, "NBT tag count exceeds limit");
                         let pv = s.string_bytes()?;
+                        budget(s)?;
                         let pk = java_string(pk, "property key")?;
                         let pv = java_string(pv, "property value")?;
                         properties.insert(pk, pv);
@@ -899,6 +911,8 @@ fn scan_litematic_header(bytes: &[u8], cancel: &AtomicBool) -> Result<LitematicH
                                     "aggregate palette entry limit exceeded"
                                 );
                                 let start_off = s.offset;
+                                let byte_limit =
+                                    start_off + MAX_PALETTE_BYTES.saturating_sub(palette_bytes);
                                 let mut entries = Vec::with_capacity(count);
                                 for i in 0..count {
                                     if i.is_multiple_of(1024) {
@@ -906,7 +920,9 @@ fn scan_litematic_header(bytes: &[u8], cancel: &AtomicBool) -> Result<LitematicH
                                     }
                                     nodes += 1;
                                     ensure!(nodes <= MAX_NODES, "NBT tag count exceeds limit");
-                                    entries.push(read_palette_entry(&mut s, 4, &mut nodes)?);
+                                    entries.push(read_palette_entry(
+                                        &mut s, 4, &mut nodes, byte_limit,
+                                    )?);
                                 }
                                 palette_bytes += s.offset - start_off;
                                 ensure!(
