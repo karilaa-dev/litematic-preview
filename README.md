@@ -63,7 +63,7 @@ cargo build --locked --release --workspace
 
 To build the MSI from a staged package folder (containing `litematic_shell.dll`, `litematic-preview.exe`, `README.md`, and `installer/litematic_msi.dll`), run `installer/build-msi.sh STAGE_DIR LitematicPreview-x64.msi [VERSION]` on Linux with `wixl` from msitools. Raise the version for each release so that Windows Installer upgrades in place.
 
-The renderer and diagnostic CLI also build on Linux. `render` always generates the build image and prints its cache/backend timings. Windows uses the DX12 or Vulkan wgpu backends. Software GPU emulators (such as WARP or llvmpipe) are skipped by default in favor of the tiled CPU rasterizer; set `LITEMATIC_GPU=software` to force a software graphics adapter or `LITEMATIC_GPU=cpu` to force CPU rasterization. The renderer also falls back to CPU rasterization if graphics initialization or readback fails. The Windows OpenGL backend is excluded because its detached window thread could outlive the DLL. Thumbnail and CLI requests support square output from 1 to 2048 pixels. The 3D pane renders at the viewport aspect ratio, up to 2048 pixels on its longer side. See the [benchmark and fixture commands](docs/performance.md).
+The renderer and diagnostic CLI also build on Linux. `render` always generates the build image and prints its cache/backend timings. Windows uses the DX12 or Vulkan wgpu backends. Software GPU emulators (such as WARP or llvmpipe) are skipped by default in favor of the tiled CPU rasterizer; set `LITEMATIC_GPU=software` to force a software graphics adapter or `LITEMATIC_GPU=cpu` to force CPU rasterization. The renderer also falls back to CPU rasterization if graphics initialization or readback fails. The Windows OpenGL backend is excluded because its detached window thread could outlive the DLL. CLI requests support square output from 1 to 2048 pixels; Explorer thumbnails are capped at 256. The 3D pane renders at the viewport aspect ratio, up to 2048 pixels on its longer side. See the [benchmark and fixture commands](docs/performance.md).
 
 ## Supported content
 
@@ -77,7 +77,7 @@ The renderer and diagnostic CLI also build on Linux. `render` always generates t
 
 ## Preview and cache behavior
 
-The thumbnail provider returns one premultiplied, top-down, 32-bit DIB at the requested size (capped at 2048). Explorer also maintains its own thumbnail cache, which can delay visible changes after replacing the asset pack. Try a fresh local copy of a schematic when diagnosing cached results.
+The thumbnail provider returns one straight-alpha (`WTSAT_ARGB`), top-down, 32-bit DIB at the requested size (capped at 256, Explorer's largest icon tier). Fully transparent pixels are white, so a cache tier that drops alpha shows white instead of black. Explorer also maintains its own thumbnail cache, which can delay visible changes after replacing the asset pack. Try a fresh local copy of a schematic when diagnosing cached results.
 
 The preview handler creates a child HWND and gives a background worker a COM-marshaled reference to the selected stream. The first paint can reuse a cached icon, a saved Litematica screenshot, or a Fast render. The worker then builds a textured mesh of the exposed faces on every side. The initial orthographic view fits the build to the pane. Dragging, zooming and resizing reuse that mesh and its atlas. The GPU keeps the geometry uploaded between frames, and the software renderer supports the same camera controls.
 

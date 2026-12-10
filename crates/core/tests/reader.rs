@@ -310,8 +310,13 @@ fn oversized_expanded_litematic_streams_without_buffering_full_nbt() {
     gz.write_all(&3955i32.to_be_bytes()).unwrap();
     gz.write_all(&[10]).unwrap();
     write_str(&mut gz, "Regions");
+    // Java writes supplementary characters as CESU-8 surrogate pairs.
     gz.write_all(&[10]).unwrap();
-    write_str(&mut gz, "Huge");
+    let region_name = cesu8::to_java_cesu8("Huge \u{1F3F0}");
+    assert_ne!(region_name.as_ref(), "Huge \u{1F3F0}".as_bytes());
+    gz.write_all(&(region_name.len() as u16).to_be_bytes())
+        .unwrap();
+    gz.write_all(&region_name).unwrap();
     // Put BlockStates FIRST (matching real Litematica files!)
     gz.write_all(&[12]).unwrap();
     write_str(&mut gz, "BlockStates");
@@ -360,6 +365,7 @@ fn oversized_expanded_litematic_streams_without_buffering_full_nbt() {
 
     let scene = parse(&payload, &RUN).unwrap();
     let reg = &scene.regions[0];
+    assert_eq!(reg.name, "Huge \u{1F3F0}");
     assert!(reg.scale >= 2);
     assert_eq!(reg.raw_size, [512, 256, 256]);
     assert_eq!(scene.stats().blocks, 1);

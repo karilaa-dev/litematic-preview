@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+cesu8 = "1.1"
 fastnbt = "2.6.3"
 flate2.workspace = true
 serde.workspace = true
