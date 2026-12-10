@@ -138,11 +138,15 @@ mod smoke {
             .0
             .iter()
             .any(|x| x[3] > 0 && x[..3].iter().any(|c| *c > 0)));
+        // Straight (non-premultiplied) BGRA: fully transparent pixels stay white so a
+        // thumbcache tier that drops alpha shows white rather than a black square.
         assert!(rgba
             .as_chunks::<4>()
             .0
             .iter()
-            .all(|x| x[..3].iter().all(|c| *c <= x[3])));
+            .filter(|x| x[3] == 0)
+            .all(|x| *x == [255, 255, 255, 0]));
+        assert!(rgba.as_chunks::<4>().0.iter().any(|x| x[3] == 0));
         assert!(DeleteObject(bitmap.into()).as_bool());
         drop(thumb);
         println!("Thumbnail DIB, refcounts and class factories passed");

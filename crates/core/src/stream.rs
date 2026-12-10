@@ -11,6 +11,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Read};
 use std::sync::atomic::AtomicBool;
 
+/// NBT strings are Java modified UTF-8: plain UTF-8 except that supplementary
+/// characters (emoji in region names) are surrogate pairs and NUL is `C0 80`.
+fn java_string(raw: Vec<u8>, what: &str) -> Result<String> {
+    match String::from_utf8(raw) {
+        Ok(s) => Ok(s),
+        Err(e) => cesu8::from_java_cesu8(e.as_bytes())
+            .map(|s| s.into_owned())
+            .map_err(|_| anyhow::anyhow!("invalid {what} string")),
+    }
+}
+
 const MAX_NODES: usize = 1_000_000;
 const MAX_DEPTH: usize = 48;
 const MAX_PALETTE_ENTRIES: usize = 131_072;
@@ -731,7 +742,7 @@ fn read_palette_entry(
                 *nodes += 1;
                 ensure!(*nodes <= MAX_NODES, "NBT tag count exceeds limit");
                 let raw = s.string_bytes()?;
-                name = Some(String::from_utf8(raw).context("invalid block name UTF-8")?);
+                name = Some(java_string(raw, "block name")?);
             }
             (b"Properties", 10) => {
                 *nodes += 1;
@@ -747,8 +758,8 @@ fn read_palette_entry(
                         *nodes += 1;
                         ensure!(*nodes <= MAX_NODES, "NBT tag count exceeds limit");
                         let pv = s.string_bytes()?;
-                        let pk = String::from_utf8(pk).context("invalid property key UTF-8")?;
-                        let pv = String::from_utf8(pv).context("invalid property value UTF-8")?;
+                        let pk = java_string(pk, "property key")?;
+                        let pv = java_string(pv, "property value")?;
                         properties.insert(pk, pv);
                     } else {
                         skip_tag(s, ptag, depth + 2, nodes)?;
@@ -846,7 +857,7 @@ fn scan_litematic_header(bytes: &[u8], cancel: &AtomicBool) -> Result<LitematicH
                     ensure!(rtag == 10, "expected region compound");
                     nodes += 1;
                     ensure!(nodes <= MAX_NODES, "NBT tag count exceeds limit");
-                    let name = String::from_utf8(rkey).context("invalid region name UTF-8")?;
+                    let name = java_string(rkey, "region name")?;
                     let mut meta = StreamRegionMeta {
                         name,
                         position: None,
