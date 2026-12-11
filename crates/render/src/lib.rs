@@ -100,6 +100,17 @@ impl Renderer {
         )
     }
 
+    /// An orbit mesh of a part of a build (such as a [`Scene::clipped`] copy)
+    /// framed like `frame`, the mesh of the whole build.
+    pub fn orbit_mesh_framed(
+        &self,
+        scene: &Scene,
+        frame: &OrbitMesh,
+        cancel: &AtomicBool,
+    ) -> Result<OrbitMesh> {
+        Ok(self.orbit_mesh(scene, cancel)?.reframe(frame))
+    }
+
     pub fn render_view(
         &self,
         scene: &OrbitMesh,

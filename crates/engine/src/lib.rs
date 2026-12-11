@@ -244,12 +244,80 @@ impl Work {
     }
 }
 
+/// Slider positions for a sliced preview, each in `0..=1`; `1` keeps the
+/// whole build. `top` keeps layers from the bottom up. `side` keeps layers
+/// from the screen's left edge along the horizontal axis closest to the
+/// screen's rightward direction ([`Camera::screen_right_axis`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slice {
+    pub top: f32,
+    pub side: f32,
+}
+
+impl Default for Slice {
+    fn default() -> Self {
+        Self { top: 1., side: 1. }
+    }
+}
+
+/// An inclusive world-space box of blocks to keep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub min: [i32; 3],
+    pub max: [i32; 3],
+}
+
+/// Layers, of `n`, that a slider at `t` keeps: at least one unless `n` is 0.
+pub fn kept_layers(n: u32, t: f32) -> u32 {
+    if n <= 1 {
+        return n;
+    }
+    let t = if t.is_nan() { 1. } else { t.clamp(0., 1.) };
+    1 + (t * (n - 1) as f32).round() as u32
+}
+
+impl Slice {
+    /// Layers along the [`Slice::top`] and [`Slice::side`] axes of a build
+    /// spanning `bounds`, as seen from `camera`.
+    pub fn layers(bounds: ([i32; 3], [i32; 3]), camera: Camera) -> [u32; 2] {
+        let (min, max) = bounds;
+        let n = |i: usize| {
+            (i64::from(max[i]) - i64::from(min[i]) + 1).clamp(0, i64::from(u32::MAX)) as u32
+        };
+        [n(1), n(camera.screen_right_axis().0)]
+    }
+
+    /// The blocks of a build spanning `bounds` that stay visible, or `None`
+    /// when the sliders keep all of them.
+    pub fn clip(self, bounds: ([i32; 3], [i32; 3]), camera: Camera) -> Option<Clip> {
+        let (mut min, mut max) = bounds;
+        let [ny, nh] = Self::layers(bounds, camera);
+        let (axis, rightward) = camera.screen_right_axis();
+        let (top, side) = (kept_layers(ny, self.top), kept_layers(nh, self.side));
+        if top == ny && side == nh {
+            return None;
+        }
+        // Layer counts fit i32 offsets because they span i32 bounds.
+        max[1] = (i64::from(min[1]) + i64::from(top) - 1) as i32;
+        if rightward {
+            max[axis] = (i64::from(min[axis]) + i64::from(side) - 1) as i32;
+        } else {
+            min[axis] = (i64::from(max[axis]) - i64::from(side) + 1) as i32;
+        }
+        Some(Clip { min, max })
+    }
+}
+
 /// The renderer owns the exact atlas used to build this selection's mesh.
 pub struct PreviewScene {
     gate: Arc<Gate>,
     renderer: Arc<Renderer>,
-    mesh: OrbitMesh,
+    scene: Arc<Scene>,
+    mesh: Arc<OrbitMesh>,
+    bounds: Option<([i32; 3], [i32; 3])>,
     stats: SceneStats,
+    /// The most recent slice's mesh. Dragging a slider rebuilds it per layer.
+    sliced: Mutex<Option<(Clip, Arc<OrbitMesh>)>>,
 }
 
 impl PreviewScene {
@@ -257,16 +325,39 @@ impl PreviewScene {
         self.stats
     }
 
+    /// The inclusive world-space box around every region.
+    pub fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
+        self.bounds
+    }
+
     pub fn frame(
         &self,
         camera: Camera,
         size: [u32; 2],
         quality: Quality,
+        slice: Slice,
         cancel: &AtomicBool,
     ) -> Result<Image> {
         let _permit = self.gate.enter(true, cancel)?;
+        let mesh = match self.bounds.and_then(|b| slice.clip(b, camera)) {
+            Some(clip) => self.sliced_mesh(clip, cancel)?,
+            None => self.mesh.clone(),
+        };
         self.renderer
-            .render_view(&self.mesh, camera, size, quality, cancel)
+            .render_view(&mesh, camera, size, quality, cancel)
+    }
+
+    fn sliced_mesh(&self, clip: Clip, cancel: &AtomicBool) -> Result<Arc<OrbitMesh>> {
+        let mut sliced = self.sliced.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, mesh)) = sliced.as_ref().filter(|(c, _)| *c == clip) {
+            return Ok(mesh.clone());
+        }
+        // Release the previous slice before building the next one.
+        *sliced = None;
+        let part = self.scene.clipped(clip.min, clip.max, cancel)?;
+        let mesh = Arc::new(self.renderer.orbit_mesh_framed(&part, &self.mesh, cancel)?);
+        *sliced = Some((clip, mesh.clone()));
+        Ok(mesh)
     }
 }
 
@@ -352,8 +443,11 @@ impl Engine {
         Ok(PreviewScene {
             gate: self.gate.clone(),
             renderer,
-            mesh,
+            bounds: scene.bounds(),
+            scene,
+            mesh: Arc::new(mesh),
             stats,
+            sliced: Mutex::new(None),
         })
     }
 
@@ -531,6 +625,54 @@ impl Engine {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn slices_keep_layers_from_the_bottom_and_the_screen_left() {
+        assert_eq!(kept_layers(0, 0.5), 0);
+        assert_eq!(kept_layers(1, 0.), 1);
+        assert_eq!(kept_layers(5, 0.), 1);
+        assert_eq!(kept_layers(5, 0.5), 3);
+        assert_eq!(kept_layers(5, 1.), 5);
+        assert_eq!(kept_layers(5, f32::NAN), 5);
+        let bounds = ([-2, 10, 3], [5, 19, 6]);
+        let home = Camera::default();
+        assert_eq!(Slice::layers(bounds, home), [10, 8]);
+        assert_eq!(Slice::default().clip(bounds, home), None);
+        // The default view's screen-right is +X.
+        let top = Slice { top: 0., side: 1. };
+        assert_eq!(
+            top.clip(bounds, home),
+            Some(Clip {
+                min: [-2, 10, 3],
+                max: [5, 10, 6]
+            })
+        );
+        let side = Slice { top: 1., side: 0.5 };
+        assert_eq!(
+            side.clip(bounds, home),
+            Some(Clip {
+                min: [-2, 10, 3],
+                max: [2, 19, 6]
+            })
+        );
+        // Turned a half circle, screen-right is -X: keep the high-X end.
+        let mut back = home;
+        back.orbit(std::f32::consts::PI / 0.008, 0.);
+        assert_eq!(back.screen_right_axis(), (0, false));
+        assert_eq!(
+            side.clip(bounds, back).map(|c| (c.min[0], c.max[0])),
+            Some((1, 5))
+        );
+        // Looking down the X axis puts -Z across the screen.
+        let mut along_x = home;
+        along_x.orbit(-std::f32::consts::FRAC_PI_4 / 0.008, 0.);
+        assert_eq!(along_x.screen_right_axis(), (2, false));
+        assert_eq!(Slice::layers(bounds, along_x), [10, 4]);
+        assert_eq!(
+            side.clip(bounds, along_x).map(|c| (c.min[2], c.max[2])),
+            Some((4, 6))
+        );
+    }
 
     #[test]
     fn cancelled_preview_yields_its_queue_slot() {

@@ -274,6 +274,44 @@ impl Scene {
         Ok(SceneStats { blocks, size })
     }
 
+    /// A copy that keeps only the cells whose minimum world corner lies inside
+    /// the inclusive box `min..=max`; every other cell becomes air. Regions keep
+    /// their placement, so meshes of the copy line up with the original.
+    pub fn clipped(&self, min: [i32; 3], max: [i32; 3], cancel: &AtomicBool) -> Result<Scene> {
+        let mut regions = Vec::with_capacity(self.regions.len());
+        for r in &self.regions {
+            check_cancel(cancel)?;
+            let scale = i64::from(r.scale.max(1));
+            // Stored cell indices whose world origin falls inside the box, per axis.
+            let keep: [std::ops::Range<usize>; 3] = std::array::from_fn(|i| {
+                let lo = (i64::from(min[i]) - i64::from(r.min[i]) + scale - 1).div_euclid(scale);
+                let hi = (i64::from(max[i]) - i64::from(r.min[i])).div_euclid(scale) + 1;
+                let n = i64::from(r.size[i]);
+                lo.clamp(0, n) as usize..hi.clamp(0, n) as usize
+            });
+            let blocks = match &r.blocks {
+                Blocks::U8(src) => Blocks::U8(keep_box(src, r.size, &keep, cancel)?),
+                Blocks::U16(src) => Blocks::U16(keep_box(src, r.size, &keep, cancel)?),
+            };
+            regions.push(Region {
+                name: r.name.clone(),
+                min: r.min,
+                size: r.size,
+                raw_size: r.raw_size,
+                scale: r.scale,
+                raw_blocks: None,
+                blocks,
+            });
+        }
+        Ok(Scene {
+            version: self.version,
+            data_version: self.data_version,
+            palette: self.palette.clone(),
+            regions,
+            preview: None,
+        })
+    }
+
     /// Approximate resident heap size for the scene-cache budget.
     pub fn size_bytes(&self) -> usize {
         self.regions.capacity() * size_of::<Region>()
@@ -368,6 +406,29 @@ fn uncovered_volume(cell: &WorldBox, covers: &[WorldBox], cancel: &AtomicBool) -
         }
     }
     Ok(free)
+}
+
+/// Copy the cells of an X-then-Z-then-Y grid inside `keep`; the rest are air.
+fn keep_box<T: Copy + Default>(
+    src: &[T],
+    size: [u32; 3],
+    keep: &[std::ops::Range<usize>; 3],
+    cancel: &AtomicBool,
+) -> Result<Vec<T>> {
+    let mut dst = vec![T::default(); src.len()];
+    if keep.iter().any(|k| k.is_empty()) {
+        return Ok(dst);
+    }
+    let [sx, _, sz] = size.map(|n| n as usize);
+    for y in keep[1].clone() {
+        check_cancel(cancel)?;
+        for z in keep[2].clone() {
+            let row = (y * sz + z) * sx;
+            let span = row + keep[0].start..row + keep[0].end;
+            dst[span.clone()].copy_from_slice(&src[span]);
+        }
+    }
+    Ok(dst)
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {

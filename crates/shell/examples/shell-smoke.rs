@@ -19,7 +19,7 @@ mod smoke {
         Graphics::Gdi::*,
         System::{Com::*, LibraryLoader::*, Ole::*},
         UI::{
-            Input::KeyboardAndMouse::{GetCapture, VK_R},
+            Input::KeyboardAndMouse::{GetCapture, VK_NEXT, VK_R},
             Shell::{PropertiesSystem::*, *},
             WindowsAndMessaging::*,
         },
@@ -276,6 +276,34 @@ mod smoke {
         wait_paint(child, actual, |p| p != initial)?;
         SendMessageW(child, WM_LBUTTONDBLCLK, None, None);
         wait_paint(child, actual, |p| p == initial)?;
+        // Slice with the right-edge slider: grab it mid-track and pull it to
+        // the bottom, then double-click it to show every layer again.
+        let (w, h) = (actual.right as i16, actual.bottom as i16);
+        SendMessageW(child, WM_LBUTTONDOWN, None, Some(pos(w - 20, h / 2)));
+        assert_eq!(GetCapture(), child);
+        SendMessageW(child, WM_MOUSEMOVE, None, Some(pos(w - 20, h - 40)));
+        wait_paint(child, actual, |p| p != initial)?;
+        SendMessageW(child, WM_LBUTTONUP, None, Some(pos(w - 20, h - 40)));
+        assert_ne!(GetCapture(), child);
+        let top = settled(child, actual)?;
+        assert!(top != initial, "the top slider did not slice the build");
+        SendMessageW(child, WM_LBUTTONDBLCLK, None, Some(pos(w - 20, h / 2)));
+        wait_paint(child, actual, |p| p == initial)?;
+        // Slice with the bottom-edge slider by clicking its track, then reset.
+        SendMessageW(child, WM_LBUTTONDOWN, None, Some(pos(w / 3, h - 20)));
+        SendMessageW(child, WM_LBUTTONUP, None, Some(pos(w / 3, h - 20)));
+        let side = settled(child, actual)?;
+        assert!(
+            side != initial && side != top,
+            "the side slider did not slice the build"
+        );
+        SendMessageW(child, WM_KEYDOWN, Some(WPARAM(VK_R.0.into())), None);
+        wait_paint(child, actual, |p| p == initial)?;
+        // Page Down removes the top layer.
+        SendMessageW(child, WM_KEYDOWN, Some(WPARAM(VK_NEXT.0.into())), None);
+        wait_paint(child, actual, |p| p != initial)?;
+        SendMessageW(child, WM_KEYDOWN, Some(WPARAM(VK_R.0.into())), None);
+        wait_paint(child, actual, |p| p == initial)?;
         // Tear down with another camera repaint in flight.
         SendMessageW(child, WM_MOUSEWHEEL, Some(WPARAM(120 << 16)), None);
         DestroyWindow(host)?; // Simulate the host tearing down its subtree first.
@@ -298,7 +326,9 @@ mod smoke {
         // Give asynchronous backend teardown a chance to fault while this
         // surrogate-like host is still alive and the DLL has been unloaded.
         std::thread::sleep(Duration::from_millis(200));
-        println!("Orbit, pan, zoom, reset, resize, progressive paints and DLL unload passed");
+        println!(
+            "Orbit, pan, zoom, slice, reset, resize, progressive paints and DLL unload passed"
+        );
         Ok(())
     }
     unsafe fn pump_one() {
@@ -321,6 +351,22 @@ mod smoke {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    /// The paint once the detailed frame for the latest input has arrived.
+    unsafe fn settled(hwnd: HWND, rect: RECT) -> Result<Vec<u8>> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last = painted(hwnd, rect)?;
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_millis(400) {
+            assert!(Instant::now() < deadline, "the preview did not settle");
+            pump_one();
+            std::thread::sleep(Duration::from_millis(5));
+            let next = painted(hwnd, rect)?;
+            if next != last {
+                (last, since) = (next, Instant::now());
+            }
+        }
+        Ok(last)
     }
     unsafe fn title(hwnd: HWND) -> String {
         let mut buf = [0; 64];

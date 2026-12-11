@@ -587,3 +587,43 @@ fn structure_void_reads_as_air() {
         .iter()
         .all(|s| s.name != "minecraft:structure_void"));
 }
+
+#[test]
+fn clipped_scene_keeps_only_cells_inside_the_box() {
+    use litematic_core::{Blocks, Region, Scene};
+    let cancel = AtomicBool::new(false);
+    let region = |min: [i32; 3], scale: u32, cells: Vec<u16>| Region {
+        name: String::new(),
+        min,
+        size: [2, 2, 2],
+        raw_size: [2 * scale; 3],
+        scale,
+        raw_blocks: None,
+        blocks: Blocks::U16(cells),
+    };
+    let scene = Scene {
+        version: 6,
+        data_version: 3700,
+        palette: Vec::new(),
+        regions: vec![
+            region([0, 0, 0], 1, (1..=8).collect()),
+            region([-4, -4, -4], 2, vec![9; 8]),
+        ],
+        preview: None,
+    };
+    let cut = scene.clipped([0, -4, 0], [1, 0, 0], &cancel).unwrap();
+    assert_eq!(cut.regions[0].min, [0, 0, 0]);
+    // X then Z then Y: only y = 0, z = 0 survives, both x.
+    assert_eq!(
+        cut.regions[0].blocks,
+        Blocks::U16(vec![1, 2, 0, 0, 0, 0, 0, 0])
+    );
+    // Coarse cells start at -4 and -2 on each axis; none starts inside x = 0..=1.
+    assert_eq!(cut.regions[1].blocks, Blocks::U16(vec![0; 8]));
+    let cut = scene.clipped([-2, -4, -4], [5, -3, 5], &cancel).unwrap();
+    assert_eq!(
+        cut.regions[1].blocks,
+        Blocks::U16(vec![0, 9, 0, 9, 0, 0, 0, 0])
+    );
+    assert_eq!(cut.regions[0].blocks, Blocks::U16(vec![0; 8]));
+}
