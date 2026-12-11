@@ -502,6 +502,48 @@ fn orbit_exposes_occluded_blocks_and_preserves_rectangular_viewport() {
 }
 
 #[test]
+fn sliced_orbit_mesh_exposes_cut_faces_inside_the_whole_builds_frame() {
+    let renderer = cpu(Assets::fallback());
+    let cancel = AtomicBool::new(false);
+    let mut scene = line(&["minecraft:red_wool"]);
+    let region = &mut scene.regions[0];
+    region.min = [-1, 4, 7];
+    region.size = [2; 3];
+    region.raw_size = [2; 3];
+    region.blocks = Blocks::U8(vec![1; 8]);
+    let whole = renderer.orbit_mesh(&scene, &cancel).unwrap();
+    assert_eq!(whole.mesh.indices.len(), 24 * 6);
+    // Keep the bottom layer: its top faces, hidden inside the cube, now show.
+    let bottom = scene.clipped([-1, 4, 7], [0, 4, 8], &cancel).unwrap();
+    let sliced = renderer
+        .orbit_mesh_framed(&bottom, &whole, &cancel)
+        .unwrap();
+    assert_eq!(sliced.mesh.indices.len(), 16 * 6);
+    assert_eq!(sliced.target, whole.target);
+    assert_eq!(sliced.fit_span, whole.fit_span);
+    let size = [96, 80];
+    let render = |mesh| {
+        renderer
+            .render_view(mesh, Camera::default(), size, Quality::Detailed, &cancel)
+            .unwrap()
+    };
+    let (full, part) = (render(&whole), render(&sliced));
+    let covered = |img: &Image| -> Vec<bool> {
+        img.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p[3] != 0)
+            .collect()
+    };
+    let (full, part) = (covered(&full), covered(&part));
+    let shown = part.iter().filter(|&&c| c).count();
+    assert!(shown > 0 && shown < full.iter().filter(|&&c| c).count());
+    // The slab stays where it sits in the whole cube instead of being refit.
+    assert!(part.iter().zip(&full).all(|(&p, &f)| !p || f));
+}
+
+#[test]
 fn gpu_orbit_matches_software_after_camera_resize_and_mesh_changes() {
     let assets = Assets::fallback();
     let Ok(gpu) = pollster::block_on(gpu::Gpu::new(&assets)) else {

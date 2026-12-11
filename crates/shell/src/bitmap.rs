@@ -264,8 +264,34 @@ pub(crate) fn backdrop(width: i32, height: i32, frame: Option<(&Frame, [i32; 4])
 }
 
 /// Alpha-blend an antialiased translucent rounded badge into a BGRA canvas.
-pub(crate) fn draw_pill(canvas: &mut [u8], width: i32, height: i32, rect: [i32; 4], radius: f32) {
-    let [rx, ry, rw, rh] = rect;
+/// Dark neutral charcoal (BGR) and its opacity for overlays on the backdrop
+/// (~#484B4B over #606060).
+pub(crate) const PILL_FILL: [u8; 3] = [42, 42, 38];
+pub(crate) const PILL_ALPHA: f32 = 0.42;
+
+/// An antialiased rounded rectangle blended over the opaque canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shape {
+    pub rect: [i32; 4],
+    pub radius: f32,
+    /// BGR.
+    pub color: [u8; 3],
+    pub alpha: f32,
+}
+
+impl Shape {
+    pub fn new(rect: [i32; 4], radius: f32, color: [u8; 3], alpha: f32) -> Self {
+        Self {
+            rect,
+            radius,
+            color,
+            alpha,
+        }
+    }
+}
+
+pub(crate) fn fill_rounded(canvas: &mut [u8], width: i32, height: i32, shape: &Shape) {
+    let [rx, ry, rw, rh] = shape.rect;
     if width <= 0 || height <= 0 || rw <= 0 || rh <= 0 {
         return;
     }
@@ -280,10 +306,9 @@ pub(crate) fn draw_pill(canvas: &mut [u8], width: i32, height: i32, rect: [i32; 
     let cy = ry as f32 + rh as f32 * 0.5;
     let hx = rw as f32 * 0.5;
     let hy = rh as f32 * 0.5;
-    let r = radius.clamp(0.0, hx.min(hy));
-    // Dark neutral charcoal over medium gray (~#484B4B over #606060).
-    let fill = [42.0f32, 42.0, 38.0]; // BGRA
-    let fill_alpha = 0.42f32;
+    let r = shape.radius.clamp(0.0, hx.min(hy));
+    let fill = shape.color.map(f32::from);
+    let fill_alpha = shape.alpha.clamp(0.0, 1.0);
     let stride = width as usize * 4;
     for y in y0..y1 {
         let dy = (y as f32 + 0.5 - cy).abs() - (hy - r);
@@ -369,7 +394,12 @@ mod tests {
         assert_eq!(px(&canvas, 2, 2), [BG_GRAY, BG_GRAY, BG_GRAY, 255]);
         assert_eq!(px(&canvas, 20, 20), [BG_GRAY, BG_GRAY, BG_GRAY, 255]);
         // Rounded pill darkens its interior while leaving the rounded corner outside untouched.
-        draw_pill(&mut canvas, 24, 24, [4, 8, 16, 12], 5.0);
+        fill_rounded(
+            &mut canvas,
+            24,
+            24,
+            &Shape::new([4, 8, 16, 12], 5.0, PILL_FILL, PILL_ALPHA),
+        );
         assert!(px(&canvas, 12, 14)[0] < BG_GRAY - 10);
         assert_eq!(px(&canvas, 4, 8), [BG_GRAY, BG_GRAY, BG_GRAY, 255]);
     }

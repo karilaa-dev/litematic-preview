@@ -2,7 +2,7 @@
 
 ## Explorer experience
 
-Ship both native handlers for Windows x64. Large and Extra large icons show a fast static isometric image of the actual build, including for schematics without a saved image. The Preview pane promptly paints an available quick image and asynchronously replaces it with a detailed interactive 3D scene over a medium-gray backdrop with a bottom-left block-count and dimension overlay. Open in a deterministic, centered isometric view. Support orbit, pan, zoom and reset in the preview pane, preserving camera state across resizes. Cancel superseded work on selection change and unload. Explorer controls its own thumbnail cache and need only request one bitmap. Progressive updates occur inside the preview window.
+Ship both native handlers for Windows x64. Large and Extra large icons show a fast static isometric image of the actual build, including for schematics without a saved image. The Preview pane promptly paints an available quick image and asynchronously replaces it with a detailed interactive 3D scene over a medium-gray backdrop with a bottom-left block-count and dimension overlay. Open in a deterministic, centered isometric view. Support orbit, pan, zoom and reset in the preview pane, preserving camera state across resizes. Right-edge and bottom-edge sliders slice the build by layer from the top and from the screen-right side, re-meshing the remaining blocks so cut faces render solid while keeping the full build's framing. Cancel superseded work on selection change and unload. Explorer controls its own thumbnail cache and need only request one bitmap. Progressive updates occur inside the preview window.
 
 ## Decoding and resources
 

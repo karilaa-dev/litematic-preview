@@ -43,6 +43,18 @@ impl Camera {
         self.zoom = (self.zoom * 1.2_f32.powf(wheel_steps)).clamp(0.05, 32.);
     }
 
+    /// The horizontal world axis (0 = X, 2 = Z) closest to the screen's
+    /// rightward direction, and whether that axis increases to the right.
+    /// The X axis wins the tie at 45° yaw, including the default view.
+    pub fn screen_right_axis(&self) -> (usize, bool) {
+        let (right, _, _) = self.basis();
+        if right.x.abs() + 1e-4 >= right.z.abs() {
+            (0, right.x > 0.)
+        } else {
+            (2, right.z > 0.)
+        }
+    }
+
     pub(crate) fn basis(&self) -> (Vec3, Vec3, Vec3) {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
@@ -55,8 +67,8 @@ impl Camera {
 pub struct OrbitMesh {
     pub(crate) mesh: Mesh,
     id: u64,
-    target: Vec3,
-    fit_span: Vec2,
+    pub(crate) target: Vec3,
+    pub(crate) fit_span: Vec2,
     depth_span: f32,
     // A face's mean depth and outward normal determine visibility and sort order in the blend pass.
     glass: Vec<(Vec3, Vec3, u32)>,
@@ -128,6 +140,15 @@ impl OrbitMesh {
             depth_span: span.length().max(0.001) * 1.01,
             glass,
         })
+    }
+
+    /// Use `frame`'s orbit target and fit, so a slice of a build stays where
+    /// the same blocks appear in the whole build's view.
+    pub(crate) fn reframe(mut self, frame: &OrbitMesh) -> Self {
+        self.target = frame.target;
+        self.fit_span = frame.fit_span;
+        self.depth_span = frame.depth_span;
+        self
     }
 
     pub(crate) fn project(&self, camera: Camera, [width, height]: [u32; 2]) -> Projection {

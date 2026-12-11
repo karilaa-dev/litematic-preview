@@ -1,7 +1,10 @@
 use super::*;
-use crate::bitmap::{backdrop_into, draw_pill, format_stats, info, Frame, LABEL_COLOR};
+use crate::bitmap::{
+    backdrop_into, fill_rounded, format_stats, info, Frame, Shape, LABEL_COLOR, PILL_ALPHA,
+    PILL_FILL,
+};
 use crate::worker::{self, Request, View};
-use litematic_engine::Camera;
+use litematic_engine::{kept_layers, Camera, Slice};
 use std::rc::Rc;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Ole::*;
@@ -222,6 +225,128 @@ impl IOleWindow_Impl for Object<Preview, 4> {
 enum Drag {
     Orbit,
     Pan,
+    Slide(Slider),
+}
+
+/// The edge sliders: `Top` on the right edge keeps layers from the bottom up,
+/// `Side` on the bottom edge keeps layers from the screen's left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slider {
+    Top,
+    Side,
+}
+
+impl Slider {
+    fn get(self, slice: Slice) -> f32 {
+        match self {
+            Self::Top => slice.top,
+            Self::Side => slice.side,
+        }
+    }
+    fn set(self, slice: &mut Slice, t: f32) {
+        match self {
+            Self::Top => slice.top = t,
+            Self::Side => slice.side = t,
+        }
+    }
+}
+
+/// A slider as last painted, in client pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Track {
+    slider: Slider,
+    /// The across-track coordinate of the centre line (x for `Top`, y for `Side`).
+    line: i32,
+    /// Along-track coordinates where the slider keeps one layer and every layer.
+    one: i32,
+    all: i32,
+    layers: u32,
+    kept: u32,
+    /// Pointer distance from the line, and past its ends, that still grabs it.
+    reach: i32,
+}
+
+impl Track {
+    fn along(&self, x: i32, y: i32) -> (i32, i32) {
+        match self.slider {
+            Slider::Top => (y, x),
+            Slider::Side => (x, y),
+        }
+    }
+    fn hit(&self, x: i32, y: i32) -> bool {
+        let (along, across) = self.along(x, y);
+        (across - self.line).abs() <= self.reach
+            && along >= self.one.min(self.all) - self.reach
+            && along <= self.one.max(self.all) + self.reach
+    }
+    fn position(&self, x: i32, y: i32) -> f32 {
+        let along = self.along(x, y).0;
+        ((along - self.one) as f32 / (self.all - self.one) as f32).clamp(0., 1.)
+    }
+    fn thumb(&self) -> i32 {
+        let span = i64::from(self.all - self.one);
+        let done = i64::from(self.kept.max(1) - 1);
+        self.one + (span * done / i64::from(self.layers.max(2) - 1)) as i32
+    }
+    /// A rectangle along the track between two along-track coordinates.
+    fn span(&self, a: i32, b: i32, thickness: i32) -> [i32; 4] {
+        let (lo, len) = (a.min(b), (a - b).abs());
+        let across = self.line - thickness / 2;
+        match self.slider {
+            Slider::Top => [across, lo, thickness, len],
+            Slider::Side => [lo, across, len, thickness],
+        }
+    }
+}
+
+/// Overlay spacing in client pixels. Everything sits on one grid: the badge's
+/// left edge, and each thumb's outer edge at the end of its track, lie
+/// `margin` from the pane's edges, and neighbouring controls are `gap` apart.
+#[derive(Clone, Copy)]
+struct Metrics {
+    margin: i32,
+    gap: i32,
+    /// Thumb radius at rest; it grows by `grow` while hovered or dragged.
+    radius: i32,
+    grow: i32,
+    thick: i32,
+    reach: i32,
+}
+
+impl Metrics {
+    fn new(scale: f64) -> Self {
+        let px = |v: f64| (v * scale).round().max(1.) as i32;
+        Self {
+            margin: px(14.),
+            gap: px(8.),
+            radius: px(7.),
+            grow: px(1.),
+            thick: px(4.),
+            reach: px(12.),
+        }
+    }
+    /// Distance from an edge to a track's centre line.
+    fn inset(&self) -> i32 {
+        self.margin + self.radius
+    }
+    /// Where each track stops short of the shared corner, so the two thumbs
+    /// stay `gap` apart.
+    fn corner(&self) -> i32 {
+        self.inset() + 2 * self.radius + self.gap
+    }
+    /// Space the bottom slider takes, for placing the badge above it.
+    fn band(&self) -> i32 {
+        self.inset() + self.radius + self.gap
+    }
+}
+
+/// Step a slider by whole layers from its current position.
+fn step_slider(t: f32, layers: u32, delta: i32) -> f32 {
+    if layers <= 1 {
+        return t;
+    }
+    let kept = (kept_layers(layers, t) as i64 + i64::from(delta)).clamp(1, i64::from(layers));
+    (kept - 1) as f32 / (layers - 1) as f32
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,8 +368,8 @@ impl Status {
     }
 }
 
-/// Monotonic frame sequence (0 for empty/loading/error), client width/height, and optional HUD pill rect.
-type CanvasKey = (u64, i32, i32, Option<[i32; 4]>);
+/// Monotonic frame sequence (0 for empty/loading/error), client width/height, and HUD shapes.
+type CanvasKey = (u64, i32, i32, Vec<Shape>);
 
 struct Pane {
     hwnd: Cell<HWND>,
@@ -255,6 +380,11 @@ struct Pane {
     running: Cell<bool>,
     timer: Cell<bool>,
     drag: Cell<Option<(Drag, u32, i32, i32)>>,
+    /// The sliders as last painted, for hit testing.
+    tracks: Cell<[Option<Track>; 2]>,
+    /// The slider under the pointer, and whether a leave notification is armed.
+    hover: Cell<Option<Slider>>,
+    leave: Cell<bool>,
     image: RefCell<Option<Rc<Frame>>>,
     frame_id: Cell<u64>,
     /// Composited client-area pixels, keyed by frame sequence and client size.
@@ -297,11 +427,15 @@ impl Pane {
                     camera: Camera::default(),
                     size: viewport(w, h),
                     quality: Quality::Detailed,
+                    slice: Slice::default(),
                 }),
                 submitted: Cell::new(None),
                 running: Cell::new(false),
                 timer: Cell::new(false),
                 drag: Cell::new(None),
+                tracks: Cell::new([None; 2]),
+                hover: Cell::new(None),
+                leave: Cell::new(false),
                 image: RefCell::default(),
                 frame_id: Cell::new(0),
                 canvas: RefCell::default(),
@@ -444,8 +578,19 @@ impl Pane {
     }
 
     fn camera(&self, change: impl FnOnce(&mut Camera)) {
+        self.change(|v| change(&mut v.camera));
+    }
+
+    fn change(&self, change: impl FnOnce(&mut View)) {
         let mut view = self.view.get();
-        change(&mut view.camera);
+        let slice = view.slice;
+        change(&mut view);
+        if view.slice != slice {
+            // Move the thumb now; the sliced frame follows when it is ready.
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
+            }
+        }
         view.quality = if self.drag.get().is_some() {
             Quality::Fast
         } else {
@@ -465,17 +610,132 @@ impl Pane {
         {
             return false;
         }
+        if unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0 {
+            match VIRTUAL_KEY(key.0 as u16) {
+                VK_LEFT => self.step(Slider::Side, -1),
+                VK_RIGHT => self.step(Slider::Side, 1),
+                VK_UP => self.step(Slider::Top, 1),
+                VK_DOWN => self.step(Slider::Top, -1),
+                _ => return false,
+            }
+            return true;
+        }
         match VIRTUAL_KEY(key.0 as u16) {
+            VK_PRIOR => self.step(Slider::Top, 1),
+            VK_NEXT => self.step(Slider::Top, -1),
             VK_LEFT => self.camera(|c| c.orbit(-12., 0.)),
             VK_RIGHT => self.camera(|c| c.orbit(12., 0.)),
             VK_UP => self.camera(|c| c.orbit(0., -12.)),
             VK_DOWN => self.camera(|c| c.orbit(0., 12.)),
             VK_ADD | VK_OEM_PLUS => self.camera(|c| c.zoom(1.)),
             VK_SUBTRACT | VK_OEM_MINUS => self.camera(|c| c.zoom(-1.)),
-            VK_R | VK_0 | VK_NUMPAD0 => self.camera(|c| *c = Camera::default()),
+            VK_R | VK_0 | VK_NUMPAD0 => self.reset(),
             _ => return false,
         }
         true
+    }
+
+    fn reset(&self) {
+        self.change(|v| {
+            v.camera = Camera::default();
+            v.slice = Slice::default();
+        });
+    }
+
+    /// Move a slider by whole layers, once the scene is ready.
+    fn step(&self, slider: Slider, delta: i32) {
+        let Some(bounds) = self.request.bounds() else {
+            return;
+        };
+        self.change(|v| {
+            let layers = Slice::layers(bounds, v.camera)[slider as usize];
+            let t = step_slider(slider.get(v.slice), layers, delta);
+            slider.set(&mut v.slice, t);
+        });
+    }
+
+    /// The slider under a client point, as last painted.
+    fn track_at(&self, x: i32, y: i32) -> Option<Track> {
+        self.tracks
+            .get()
+            .into_iter()
+            .flatten()
+            .find(|t| t.hit(x, y))
+    }
+
+    /// Lay out the sliders once the 3D view is up and the build is more than
+    /// one layer deep along their axes.
+    fn layout_tracks(&self, cw: i32, ch: i32, m: Metrics) -> [Option<Track>; 2] {
+        let view = self.view.get();
+        let bounds = self.request.bounds();
+        let Some(bounds) = bounds.filter(|_| {
+            self.interactive.get()
+                && self.status.get() == Status::Interactive
+                && self.image.borrow().is_some()
+        }) else {
+            return [None; 2];
+        };
+        let (inset, corner, shortest) = (m.inset(), m.corner(), 4 * m.corner() / 3);
+        let [top, side] = Slice::layers(bounds, view.camera);
+        let track = |slider: Slider, layers: u32, line: i32, one: i32, all: i32| {
+            (layers > 1 && (one - all).abs() >= shortest).then_some(Track {
+                slider,
+                line,
+                one,
+                all,
+                layers,
+                kept: kept_layers(layers, slider.get(view.slice)),
+                reach: m.reach,
+            })
+        };
+        [
+            track(Slider::Top, top, cw - inset, ch - corner, inset),
+            track(Slider::Side, side, ch - inset, inset, cw - corner),
+        ]
+    }
+
+    /// The slider a pointer at client `x`, `y` would grab, highlighted while
+    /// the pointer stays over it.
+    fn hover_at(&self, hwnd: HWND, x: i32, y: i32) {
+        let over = self.track_at(x, y).map(|t| t.slider);
+        if !self.leave.get() {
+            let mut track = KeyboardAndMouse::TRACKMOUSEEVENT {
+                cbSize: size_of::<KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                dwFlags: KeyboardAndMouse::TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            self.leave
+                .set(unsafe { KeyboardAndMouse::TrackMouseEvent(&mut track) }.is_ok());
+        }
+        self.set_hover(hwnd, over);
+    }
+
+    fn set_hover(&self, hwnd: HWND, over: Option<Slider>) {
+        let was = self.hover.replace(over);
+        if was == over {
+            return;
+        }
+        unsafe {
+            // The controls tooltip would cover a slider's layer label.
+            let tip = self.tooltip.get();
+            if was.is_none() != over.is_none() && !tip.is_invalid() {
+                if over.is_some() {
+                    SendMessageW(tip, TTM_POP, None, None);
+                }
+                SendMessageW(tip, TTM_ACTIVATE, Some(WPARAM(over.is_none().into())), None);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    /// The slider being dragged, or else the one under the pointer.
+    fn focused_slider(&self) -> Option<Slider> {
+        match self.drag.get() {
+            Some((Drag::Slide(slider), ..)) => Some(slider),
+            Some(_) => None,
+            None => self.hover.get(),
+        }
     }
 
     fn drag_to(&self, x: i32, y: i32) {
@@ -485,6 +745,12 @@ impl Pane {
         self.drag.set(Some((mode, release, x, y)));
         let (dx, dy) = ((x - prev_x) as f32, (y - prev_y) as f32);
         match mode {
+            Drag::Slide(slider) => {
+                if let Some(track) = self.tracks.get()[slider as usize] {
+                    let t = track.position(x, y);
+                    self.change(|v| slider.set(&mut v.slice, t));
+                }
+            }
             Drag::Orbit => self.camera(|c| c.orbit(dx, dy)),
             Drag::Pan => {
                 let mut r = RECT::default();
@@ -496,7 +762,13 @@ impl Pane {
     }
 
     fn end_drag(&self) {
-        if self.drag.take().is_some() {
+        if let Some((mode, ..)) = self.drag.take() {
+            if matches!(mode, Drag::Slide(_)) {
+                // Drop the layer label even when no new frame follows.
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
+                }
+            }
             self.camera(|_| {});
         }
     }
@@ -539,26 +811,117 @@ impl Pane {
             GetStockObject(DEFAULT_GUI_FONT)
         };
         let old_font = SelectObject(dc, font_handle);
-        let pill = badge.as_deref().and_then(|text| {
+        let px = |v: f64| (v * scale).round() as i32;
+        let m = Metrics::new(scale);
+        let tracks = self.layout_tracks(cw, ch, m);
+        self.tracks.set(tracks);
+        let measure = |text: &str| {
             let wide: Vec<u16> = text.encode_utf16().collect();
             let mut ext = SIZE::default();
-            if !GetTextExtentPoint32W(dc, &wide, &mut ext).as_bool() {
-                return None;
-            }
-            let margin = (14.0 * scale).round() as i32;
-            let pad_x = (12.0 * scale).round() as i32;
-            let pad_y = (7.0 * scale).round() as i32;
-            let pw = ext.cx + pad_x * 2;
-            let ph = ext.cy + pad_y * 2;
-            let px = margin;
-            let py = ch - margin - ph;
-            if px >= 0 && py >= 0 && px + pw <= cw && py + ph <= ch {
-                Some(([px, py, pw, ph], wide))
+            GetTextExtentPoint32W(dc, &wide, &mut ext)
+                .as_bool()
+                .then(|| (ext.cx + px(12.) * 2, ext.cy + px(7.) * 2, wide))
+        };
+        let fits = |[x, y, w, h]: [i32; 4]| x >= 0 && y >= 0 && x + w <= cw && y + h <= ch;
+        // Text pills: the stats badge above the bottom slider and clear of the
+        // right one, and the layer label of a hovered or dragged slider.
+        let mut labels: Vec<([i32; 4], Vec<u16>)> = Vec::new();
+        if let Some((pw, ph, wide)) = badge.as_deref().and_then(measure) {
+            // Reserve the slider band whenever the scene is ready, so the badge
+            // does not jump when the sliders appear.
+            let bottom = if self.request.scene_ready() {
+                m.band()
             } else {
-                None
+                m.margin
+            };
+            let right = if tracks[0].is_some() {
+                m.corner()
+            } else {
+                m.margin
+            };
+            let rect = [m.margin, ch - bottom - ph, pw, ph];
+            if fits(rect) && rect[0] + pw <= cw - right {
+                labels.push((rect, wide));
             }
-        });
-        let pill_rect = pill.as_ref().map(|(r, _)| *r);
+        }
+        let focused = self
+            .focused_slider()
+            .and_then(|slider| tracks[slider as usize]);
+        if let Some(track) = focused {
+            let axis = match track.slider {
+                Slider::Top => "Y",
+                Slider::Side if self.view.get().camera.screen_right_axis().0 == 0 => "X",
+                Slider::Side => "Z",
+            };
+            let text = format!("{axis} {} / {}", track.kept, track.layers);
+            if let Some((pw, ph, wide)) = measure(&text) {
+                let thumb = track.thumb();
+                let gap = m.radius + m.grow + m.gap;
+                let rect = match track.slider {
+                    Slider::Top => [track.line - gap - pw, thumb - ph / 2, pw, ph],
+                    Slider::Side => [thumb - pw / 2, track.line - gap - ph, pw, ph],
+                };
+                // Keep the label inside the grid margins.
+                let mut rect = [
+                    rect[0].clamp(m.margin, (cw - m.margin - pw).max(m.margin)),
+                    rect[1].clamp(m.margin, (ch - m.margin - ph).max(m.margin)),
+                    pw,
+                    ph,
+                ];
+                // Stack it above the badge rather than over it.
+                let overlaps = |a: [i32; 4], b: [i32; 4]| {
+                    a[0] < b[0] + b[2]
+                        && b[0] < a[0] + a[2]
+                        && a[1] < b[1] + b[3]
+                        && b[1] < a[1] + a[3]
+                };
+                if let Some((badge, _)) = labels.first().filter(|(b, _)| overlaps(rect, *b)) {
+                    rect[1] = badge[1] - m.gap - ph;
+                }
+                if fits(rect) {
+                    labels.push((rect, wide));
+                }
+            }
+        }
+        let mut shapes: Vec<Shape> = labels
+            .iter()
+            .map(|(rect, _)| Shape::new(*rect, px(7.) as f32, PILL_FILL, PILL_ALPHA))
+            .collect();
+        for track in tracks.into_iter().flatten() {
+            // Quiet at rest, stronger under the pointer or while dragged.
+            let lit = focused.is_some_and(|f| f.slider == track.slider);
+            let thumb = track.thumb();
+            // Fully rounded ends: the radius clamps to half the thickness.
+            let groove = track.span(track.one, track.all, m.thick);
+            let kept = track.span(track.one, thumb, m.thick);
+            shapes.push(Shape::new(
+                groove,
+                f32::MAX,
+                PILL_FILL,
+                if lit { 0.55 } else { 0.4 },
+            ));
+            shapes.push(Shape::new(
+                kept,
+                f32::MAX,
+                [240, 240, 240],
+                if lit { 0.95 } else { 0.75 },
+            ));
+            let r = m.radius + if lit { m.grow } else { 0 };
+            let disc = |r: i32| match track.slider {
+                Slider::Top => [track.line - r, thumb - r, 2 * r, 2 * r],
+                Slider::Side => [thumb - r, track.line - r, 2 * r, 2 * r],
+            };
+            // A soft two-step shadow lifts the thumb off busy builds.
+            for (spread, alpha) in [(2 * m.grow, 0.16), (m.grow, 0.3)] {
+                shapes.push(Shape::new(
+                    disc(r + spread),
+                    (r + spread) as f32,
+                    [20, 20, 20],
+                    alpha,
+                ));
+            }
+            shapes.push(Shape::new(disc(r), r as f32, [250, 250, 250], 1.));
+        }
         let key = (
             if image.is_some() {
                 self.frame_id.get()
@@ -567,7 +930,7 @@ impl Pane {
             },
             cw,
             ch,
-            pill_rect,
+            shapes,
         );
         let mut canvas = self.canvas.borrow_mut();
         if canvas.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -587,8 +950,8 @@ impl Pane {
             });
             let mut buf = canvas.take().map_or_else(Vec::new, |(_, b)| b);
             backdrop_into(&mut buf, cw, ch, placed);
-            if let Some(pr) = pill_rect {
-                draw_pill(&mut buf, cw, ch, pr, (7.0 * scale) as f32);
+            for shape in &key.3 {
+                fill_rounded(&mut buf, cw, ch, shape);
             }
             *canvas = Some((key, buf));
         }
@@ -610,7 +973,7 @@ impl Pane {
         );
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, COLORREF(LABEL_COLOR));
-        if let Some(([px, py, pw, ph], mut wide)) = pill {
+        for ([px, py, pw, ph], mut wide) in labels {
             let mut pr = RECT {
                 left: px,
                 top: py,
@@ -623,7 +986,8 @@ impl Pane {
                 &mut pr,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
-        } else if image.is_none() {
+        }
+        if image.is_none() {
             let label = if unavailable && self.request.scene_ready() {
                 "Unable to draw this view. Double-click or press R to reset."
             } else if unavailable {
@@ -670,7 +1034,7 @@ unsafe fn controls_tip(hwnd: HWND) -> HWND {
         hwnd,
         uId: hwnd.0 as usize,
         lpszText: PWSTR(
-            w!("Drag to orbit. Right-drag to pan. Scroll to zoom. Press R to reset.")
+            w!("Drag to orbit. Right-drag to pan. Scroll to zoom. Drag the edge sliders to slice. Press R to reset.")
                 .as_ptr()
                 .cast_mut(),
         ),
@@ -720,12 +1084,18 @@ unsafe extern "system" fn proc(
                 let _ = KeyboardAndMouse::SetFocus(Some(hwnd));
                 KeyboardAndMouse::SetCapture(hwnd);
                 let (x, y) = mouse_point(l);
+                let track = pane.track_at(x, y).filter(|_| msg == WM_LBUTTONDOWN);
                 let (mode, release) = match msg {
+                    _ if track.is_some() => (Drag::Slide(track.unwrap().slider), WM_LBUTTONUP),
                     WM_LBUTTONDOWN => (Drag::Orbit, WM_LBUTTONUP),
                     WM_RBUTTONDOWN => (Drag::Pan, WM_RBUTTONUP),
                     _ => (Drag::Pan, WM_MBUTTONUP),
                 };
                 pane.drag.set(Some((mode, release, x, y)));
+                if track.is_some() {
+                    // A click on a slider's track jumps the thumb there.
+                    pane.drag_to(x, y);
+                }
             }
             LRESULT(0)
         }
@@ -733,6 +1103,38 @@ unsafe extern "system" fn proc(
             let (x, y) = mouse_point(l);
             pane.drag_to(x, y);
             LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = mouse_point(l);
+            pane.hover_at(hwnd, x, y);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            pane.leave.set(false);
+            pane.set_hover(hwnd, None);
+            LRESULT(0)
+        }
+        WM_SETCURSOR if (l.0 & 0xffff) as u32 == HTCLIENT => {
+            let mut at = POINT::default();
+            let over = match pane.drag.get() {
+                Some((Drag::Slide(slider), ..)) => Some(slider),
+                Some(_) => None,
+                None if GetCursorPos(&mut at).is_ok()
+                    && ScreenToClient(hwnd, &mut at).as_bool() =>
+                {
+                    pane.track_at(at.x, at.y).map(|t| t.slider)
+                }
+                None => None,
+            };
+            let shape = match over {
+                Some(Slider::Top) => IDC_SIZENS,
+                Some(Slider::Side) => IDC_SIZEWE,
+                None => IDC_ARROW,
+            };
+            if let Ok(cursor) = LoadCursorW(None, shape) {
+                SetCursor(Some(cursor));
+            }
+            LRESULT(1)
         }
         WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP
             if pane
@@ -746,6 +1148,7 @@ unsafe extern "system" fn proc(
             if KeyboardAndMouse::GetCapture() == hwnd {
                 let _ = KeyboardAndMouse::ReleaseCapture();
             }
+            pane.hover_at(hwnd, x, y);
             LRESULT(0)
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -760,7 +1163,12 @@ unsafe extern "system" fn proc(
         WM_LBUTTONDBLCLK => {
             // Take focus so R also works after only hovering and scrolling.
             let _ = KeyboardAndMouse::SetFocus(Some(hwnd));
-            pane.camera(|c| *c = Camera::default());
+            let (x, y) = mouse_point(l);
+            match pane.track_at(x, y) {
+                // Double-clicking a slider shows every layer along its axis again.
+                Some(track) => pane.change(|v| track.slider.set(&mut v.slice, 1.)),
+                None => pane.reset(),
+            }
             LRESULT(0)
         }
         WM_KEYDOWN if pane.key(w) => LRESULT(0),

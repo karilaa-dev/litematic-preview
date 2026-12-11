@@ -1,6 +1,6 @@
 use super::*;
 use crate::bitmap::Frame;
-use litematic_engine::{Camera, PreviewScene, SceneStats};
+use litematic_engine::{Camera, PreviewScene, SceneStats, Slice};
 use std::sync::OnceLock;
 use windows::Win32::System::{LibraryLoader::*, Threading::*};
 
@@ -18,6 +18,7 @@ pub(crate) struct View {
     pub camera: Camera,
     pub size: [u32; 2],
     pub quality: Quality,
+    pub slice: Slice,
 }
 
 // One scene and mailbox per selection. Only one callback for this request is
@@ -35,6 +36,9 @@ impl Request {
     }
     pub fn stats(&self) -> Option<SceneStats> {
         self.scene.get().map(PreviewScene::stats)
+    }
+    pub fn bounds(&self) -> Option<([i32; 3], [i32; 3])> {
+        self.scene.get().and_then(PreviewScene::bounds)
     }
     pub fn new(stream: &IStream) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
@@ -142,12 +146,13 @@ fn run(job: &Work) {
         let _ = req.scene.set(scene);
     }
     let view = job.view;
-    if let Ok(image) =
-        req.scene
-            .get()
-            .unwrap()
-            .frame(view.camera, view.size, view.quality, &req.cancel)
-    {
+    if let Ok(image) = req.scene.get().unwrap().frame(
+        view.camera,
+        view.size,
+        view.quality,
+        view.slice,
+        &req.cancel,
+    ) {
         if !req.cancel.load(SeqCst) {
             let frame = Frame::viewport(&image).ok();
             req.mailbox

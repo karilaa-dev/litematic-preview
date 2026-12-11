@@ -29,7 +29,12 @@ The Preview pane draws the build over a neutral medium-gray (`#606060`) backgrou
 | Orbit | Left-drag | Arrow keys |
 | Pan | Right-drag or middle-drag | |
 | Zoom | Mouse wheel | Plus or minus |
-| Reset and fit | Double-click | R or 0 |
+| Slice from the top | Drag the right-edge slider | Page Up/Down or Shift+Up/Down |
+| Slice from the side | Drag the bottom-edge slider | Shift+Left/Right |
+| Show every layer again | Double-click a slider | |
+| Reset camera and slices | Double-click the build | R or 0 |
+
+The right-edge slider keeps layers from the bottom up. The bottom-edge slider keeps layers from the left of the screen along the horizontal axis (X or Z) that runs most nearly left to right in the current view, so the cut follows the camera as you orbit. Exposed faces at a cut are drawn solid, and the build stays where it sits in the full view. A label shows the axis and layer count while you drag.
 
 Installation writes the current user's COM class registrations, thumbnail and preview associations, and PreviewHandlers entry. It leaves the file-open association intact. The extension uses the normal shell hosts and their integrity policies. There is no service, background daemon, or network dependency while browsing.
 
@@ -97,7 +102,7 @@ cargo run --release --locked -p litematic-core --example fixtures -- fixtures
 cargo run --release --locked -p litematic-shell --example shell-smoke -- target/release/litematic_shell.dll fixtures/small.litematic
 ```
 
-The Windows workflow builds the x64 DLL, checks its PE exports, and exercises COM activation, DIB pixels/ownership, progressive paints, orbit, pan, zoom, reset, keyboard forwarding, resizing, selection changes and unload through the native harness for both `.litematic` and `.schem` fixtures. It also tests per-user script registration/rollback, standard-user Shell and `prevhost.exe` activation via `registered-smoke`, and MSI install/uninstall. The Windows job hands its staged files to a Linux packaging job, which builds the ZIP and MSI. On full `v*` release tags (excluding prereleases and `main` nightlies), that job also signs and timestamps the DLLs, CLI, PowerShell scripts and MSI through Azure Artifact Signing, using [jsign](https://github.com/ebourg/jsign) via [`installer/sign.sh`](installer/sign.sh) (GitHub OIDC in the `windows` environment, using `installer/windows-signing-credential.json`). Other builds skip the signing steps and the environment. A clean Windows runner then verifies the Authenticode signatures and timestamps, and the workflow publishes the signed MSI, ZIP and `SHA256SUMS.txt` to GitHub Releases. Nightly builds on `main` publish unsigned packages. See the [Build and verify workflow](https://github.com/karilaa-dev/litematic-preview/actions/workflows/build.yml) for CI runs and artifacts.
+The Windows workflow builds the x64 DLL, checks its PE exports, and exercises COM activation, DIB pixels/ownership, progressive paints, orbit, pan, zoom, slicing, reset, keyboard forwarding, resizing, selection changes and unload through the native harness for both `.litematic` and `.schem` fixtures. It also tests per-user script registration/rollback, standard-user Shell and `prevhost.exe` activation via `registered-smoke`, and MSI install/uninstall. The Windows job hands its staged files to a Linux packaging job, which builds the ZIP and MSI. On full `v*` release tags (excluding prereleases and `main` nightlies), that job also signs and timestamps the DLLs, CLI, PowerShell scripts and MSI through Azure Artifact Signing, using [jsign](https://github.com/ebourg/jsign) via [`installer/sign.sh`](installer/sign.sh) (GitHub OIDC in the `windows` environment, using `installer/windows-signing-credential.json`). Other builds skip the signing steps and the environment. A clean Windows runner then verifies the Authenticode signatures and timestamps, and the workflow publishes the signed MSI, ZIP and `SHA256SUMS.txt` to GitHub Releases. Nightly builds on `main` publish unsigned packages. See the [Build and verify workflow](https://github.com/karilaa-dev/litematic-preview/actions/workflows/build.yml) for CI runs and artifacts.
 
 The orbit renderer tests check formerly hidden faces, rectangular viewports, pan, zoom and reset on CPU, and compare Vulkan readback with the CPU image. The Windows smoke harness sends input to the native preview child and checks the resulting pixels across three DLL load and unload cycles.
 
