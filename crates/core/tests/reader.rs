@@ -626,4 +626,10 @@ fn clipped_scene_keeps_only_cells_inside_the_box() {
         Blocks::U16(vec![0, 9, 0, 9, 0, 0, 0, 0])
     );
     assert_eq!(cut.regions[0].blocks, Blocks::U16(vec![0; 8]));
+    // A coarse cell that only partly meets the box still shows.
+    let cut = scene.clipped([-3, -4, -4], [-3, -3, -3], &cancel).unwrap();
+    assert_eq!(
+        cut.regions[1].blocks,
+        Blocks::U16(vec![9, 0, 0, 0, 0, 0, 0, 0])
+    );
 }

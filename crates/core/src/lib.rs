@@ -274,17 +274,17 @@ impl Scene {
         Ok(SceneStats { blocks, size })
     }
 
-    /// A copy that keeps only the cells whose minimum world corner lies inside
-    /// the inclusive box `min..=max`; every other cell becomes air. Regions keep
+    /// A copy that keeps only the cells that meet the inclusive box
+    /// `min..=max`; every other cell becomes air. Regions keep
     /// their placement, so meshes of the copy line up with the original.
     pub fn clipped(&self, min: [i32; 3], max: [i32; 3], cancel: &AtomicBool) -> Result<Scene> {
         let mut regions = Vec::with_capacity(self.regions.len());
         for r in &self.regions {
             check_cancel(cancel)?;
             let scale = i64::from(r.scale.max(1));
-            // Stored cell indices whose world origin falls inside the box, per axis.
+            // Stored cell indices whose blocks meet the box, per axis.
             let keep: [std::ops::Range<usize>; 3] = std::array::from_fn(|i| {
-                let lo = (i64::from(min[i]) - i64::from(r.min[i]) + scale - 1).div_euclid(scale);
+                let lo = (i64::from(min[i]) - i64::from(r.min[i])).div_euclid(scale);
                 let hi = (i64::from(max[i]) - i64::from(r.min[i])).div_euclid(scale) + 1;
                 let n = i64::from(r.size[i]);
                 lo.clamp(0, n) as usize..hi.clamp(0, n) as usize

@@ -364,6 +364,7 @@ fn both_triangles_of_a_translucent_quad_cover_each_pixel_once() {
         solid_buckets: mesh::empty_buckets(),
         cutout_buckets: mesh::empty_buckets(),
         has_orbit_buckets: false,
+        origin: glam::DVec3::ZERO,
     };
     let pixels = raster::draw(&mesh, &assets, 16, &AtomicBool::new(false)).unwrap();
     assert!(pixels
@@ -521,6 +522,24 @@ fn sliced_orbit_mesh_exposes_cut_faces_inside_the_whole_builds_frame() {
     assert_eq!(sliced.mesh.indices.len(), 16 * 6);
     assert_eq!(sliced.target, whole.target);
     assert_eq!(sliced.fit_span, whole.fit_span);
+    // The slab keeps the cube's bottom face instead of recentring on itself.
+    let extent = |m: &OrbitMesh, axis: usize| {
+        let values = m.mesh.vertices.iter().map(|v| v.p[axis]);
+        (
+            values.clone().fold(f32::INFINITY, f32::min),
+            values.fold(f32::NEG_INFINITY, f32::max),
+        )
+    };
+    let (bottom, top) = extent(&whole, 1);
+    assert_eq!(extent(&sliced, 1), (bottom, bottom + 1.));
+    assert!(top > bottom + 1.5);
+    // A single column on the low-X side stays on that side.
+    let column = scene.clipped([-1, 4, 7], [-1, 5, 8], &cancel).unwrap();
+    let column = renderer
+        .orbit_mesh_framed(&column, &whole, &cancel)
+        .unwrap();
+    let (left, _) = extent(&whole, 0);
+    assert_eq!(extent(&column, 0), (left, left + 1.));
     let size = [96, 80];
     let render = |mesh| {
         renderer

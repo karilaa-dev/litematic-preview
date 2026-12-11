@@ -34,6 +34,9 @@ pub struct Mesh {
     pub(crate) solid_buckets: [std::ops::Range<u32>; 7],
     pub(crate) cutout_buckets: [std::ops::Range<u32>; 7],
     pub(crate) has_orbit_buckets: bool,
+    /// The world point at the orbit mesh's local origin. Meshes centre on
+    /// their own occupied blocks, so a slice of a build has a different one.
+    pub(crate) origin: DVec3,
 }
 
 impl Mesh {
@@ -476,6 +479,7 @@ fn empty_mesh() -> Mesh {
         solid_buckets: empty_buckets(),
         cutout_buckets: empty_buckets(),
         has_orbit_buckets: false,
+        origin: DVec3::ZERO,
     }
 }
 
@@ -1135,6 +1139,7 @@ impl MeshBuilder {
             solid_buckets,
             cutout_buckets,
             has_orbit_buckets: self.orbit,
+            origin: DVec3::ZERO,
         })
     }
 }
@@ -1399,7 +1404,11 @@ fn mesh_dense_grid(
         }
     }
 
-    out.finish(mode, cancel).map(Some)
+    let mesh = out.finish(mode, cancel)?;
+    Ok(Some(Mesh {
+        origin: center,
+        ..mesh
+    }))
 }
 
 fn build_multi_region(
@@ -1783,7 +1792,11 @@ fn build_multi_sparse(
         }
     }
 
-    out.finish(mode, cancel).map(Some)
+    let mesh = out.finish(mode, cancel)?;
+    Ok(Some(Mesh {
+        origin: center,
+        ..mesh
+    }))
 }
 
 #[inline]
