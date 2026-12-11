@@ -224,6 +224,7 @@ impl Projection {
             solid_buckets: crate::mesh::empty_buckets(),
             cutout_buckets: crate::mesh::empty_buckets(),
             has_orbit_buckets: false,
+            origin: mesh.origin,
         })
     }
 }

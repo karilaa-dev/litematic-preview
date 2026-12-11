@@ -108,7 +108,14 @@ impl Renderer {
         frame: &OrbitMesh,
         cancel: &AtomicBool,
     ) -> Result<OrbitMesh> {
-        Ok(self.orbit_mesh(scene, cancel)?.reframe(frame))
+        let mut mesh = mesh::build_mesh(scene, &self.assets, mesh::MeshMode::Orbit, cancel)?;
+        // Move the slice into the whole mesh's coordinates, where its blocks sit.
+        let shift = (mesh.origin - frame.mesh.origin).as_vec3();
+        for v in &mut mesh.vertices {
+            v.p = (glam::Vec3::from(v.p) + shift).to_array();
+        }
+        mesh.origin = frame.mesh.origin;
+        Ok(OrbitMesh::new(mesh, cancel)?.reframe(frame))
     }
 
     pub fn render_view(
