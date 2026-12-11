@@ -289,6 +289,14 @@ mod smoke {
         assert!(top != initial, "the top slider did not slice the build");
         SendMessageW(child, WM_LBUTTONDBLCLK, None, Some(pos(w - 20, h / 2)));
         wait_paint(child, actual, |p| p == initial)?;
+        // Pressing the thumb off-centre leaves the slice as it was.
+        SendMessageW(child, WM_LBUTTONDOWN, None, Some(pos(w - 21, 21 + 6)));
+        SendMessageW(child, WM_LBUTTONUP, None, Some(pos(w - 21, 21 + 6)));
+        SendMessageW(child, 0x02A3 /* WM_MOUSELEAVE */, None, None);
+        assert!(
+            settled(child, actual)? == initial,
+            "grabbing the thumb moved it"
+        );
         // Slice with the bottom-edge slider by clicking its track, then reset.
         SendMessageW(child, WM_LBUTTONDOWN, None, Some(pos(w / 3, h - 20)));
         SendMessageW(child, WM_LBUTTONUP, None, Some(pos(w / 3, h - 20)));
