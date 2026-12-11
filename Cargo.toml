@@ -4,7 +4,7 @@ members = ["crates/core", "crates/render", "crates/engine", "crates/cli", "crate
 
 [workspace.package]
 edition = "2021"
-version = "1.0.1"
+version = "1.0.2"
 
 [workspace.dependencies]
 anyhow = "1"
