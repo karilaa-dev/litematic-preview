@@ -225,7 +225,17 @@ impl IOleWindow_Impl for Object<Preview, 4> {
 enum Drag {
     Orbit,
     Pan,
-    Slide(Slider),
+    /// A slider, and the grab when the press landed on its thumb.
+    Slide(Slider, Option<Grab>),
+}
+
+/// A thumb press: the slider's position and the pointer's along-track
+/// coordinate at that moment. Dragging moves the slider by the pointer's
+/// travel, so pressing the thumb anywhere leaves the slice as it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Grab {
+    t: f32,
+    along: i32,
 }
 
 /// The edge sliders: `Top` on the right edge keeps layers from the bottom up,
@@ -264,6 +274,9 @@ struct Track {
     kept: u32,
     /// Pointer distance from the line, and past its ends, that still grabs it.
     reach: i32,
+    /// Along-track distance from the thumb's centre that grabs the thumb
+    /// rather than jumping to the click.
+    thumb_reach: i32,
 }
 
 impl Track {
@@ -279,9 +292,21 @@ impl Track {
             && along >= self.one.min(self.all) - self.reach
             && along <= self.one.max(self.all) + self.reach
     }
-    fn position(&self, x: i32, y: i32) -> f32 {
+    /// A grab of the thumb, when a press at `x`, `y` lands on it.
+    fn grab(&self, x: i32, y: i32, t: f32) -> Option<Grab> {
         let along = self.along(x, y).0;
-        ((along - self.one) as f32 / (self.all - self.one) as f32).clamp(0., 1.)
+        ((along - self.thumb()).abs() <= self.thumb_reach).then_some(Grab { t, along })
+    }
+    /// The slider position for the pointer at `x`, `y`: relative to the grab
+    /// while dragging the thumb, else under the pointer.
+    fn position(&self, x: i32, y: i32, grab: Option<Grab>) -> f32 {
+        let along = self.along(x, y).0;
+        let span = (self.all - self.one) as f32;
+        match grab {
+            Some(g) => g.t + (along - g.along) as f32 / span,
+            None => (along - self.one) as f32 / span,
+        }
+        .clamp(0., 1.)
     }
     fn thumb(&self) -> i32 {
         let span = i64::from(self.all - self.one);
@@ -610,17 +635,21 @@ impl Pane {
         {
             return false;
         }
-        if unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0 {
-            match VIRTUAL_KEY(key.0 as u16) {
+        let key = VIRTUAL_KEY(key.0 as u16);
+        // Shift turns the arrows into slider steps; other keys ignore it, so
+        // the main keyboard's Shift+= still zooms in.
+        if [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN].contains(&key)
+            && unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0
+        {
+            match key {
                 VK_LEFT => self.step(Slider::Side, -1),
                 VK_RIGHT => self.step(Slider::Side, 1),
                 VK_UP => self.step(Slider::Top, 1),
-                VK_DOWN => self.step(Slider::Top, -1),
-                _ => return false,
+                _ => self.step(Slider::Top, -1),
             }
             return true;
         }
-        match VIRTUAL_KEY(key.0 as u16) {
+        match key {
             VK_PRIOR => self.step(Slider::Top, 1),
             VK_NEXT => self.step(Slider::Top, -1),
             VK_LEFT => self.camera(|c| c.orbit(-12., 0.)),
@@ -686,6 +715,7 @@ impl Pane {
                 layers,
                 kept: kept_layers(layers, slider.get(view.slice)),
                 reach: m.reach,
+                thumb_reach: m.radius + m.grow,
             })
         };
         [
@@ -732,7 +762,7 @@ impl Pane {
     /// The slider being dragged, or else the one under the pointer.
     fn focused_slider(&self) -> Option<Slider> {
         match self.drag.get() {
-            Some((Drag::Slide(slider), ..)) => Some(slider),
+            Some((Drag::Slide(slider, _), ..)) => Some(slider),
             Some(_) => None,
             None => self.hover.get(),
         }
@@ -745,9 +775,9 @@ impl Pane {
         self.drag.set(Some((mode, release, x, y)));
         let (dx, dy) = ((x - prev_x) as f32, (y - prev_y) as f32);
         match mode {
-            Drag::Slide(slider) => {
+            Drag::Slide(slider, grab) => {
                 if let Some(track) = self.tracks.get()[slider as usize] {
-                    let t = track.position(x, y);
+                    let t = track.position(x, y, grab);
                     self.change(|v| slider.set(&mut v.slice, t));
                 }
             }
@@ -763,7 +793,7 @@ impl Pane {
 
     fn end_drag(&self) {
         if let Some((mode, ..)) = self.drag.take() {
-            if matches!(mode, Drag::Slide(_)) {
+            if matches!(mode, Drag::Slide(..)) {
                 // Drop the layer label even when no new frame follows.
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
@@ -1086,14 +1116,19 @@ unsafe extern "system" fn proc(
                 let (x, y) = mouse_point(l);
                 let track = pane.track_at(x, y).filter(|_| msg == WM_LBUTTONDOWN);
                 let (mode, release) = match msg {
-                    _ if track.is_some() => (Drag::Slide(track.unwrap().slider), WM_LBUTTONUP),
+                    _ if track.is_some() => {
+                        let track = track.unwrap();
+                        let t = track.slider.get(pane.view.get().slice);
+                        (Drag::Slide(track.slider, track.grab(x, y, t)), WM_LBUTTONUP)
+                    }
                     WM_LBUTTONDOWN => (Drag::Orbit, WM_LBUTTONUP),
                     WM_RBUTTONDOWN => (Drag::Pan, WM_RBUTTONUP),
                     _ => (Drag::Pan, WM_MBUTTONUP),
                 };
                 pane.drag.set(Some((mode, release, x, y)));
                 if track.is_some() {
-                    // A click on a slider's track jumps the thumb there.
+                    // A click on a slider's track jumps the thumb there; one
+                    // on the thumb leaves it in place.
                     pane.drag_to(x, y);
                 }
             }
@@ -1117,7 +1152,7 @@ unsafe extern "system" fn proc(
         WM_SETCURSOR if (l.0 & 0xffff) as u32 == HTCLIENT => {
             let mut at = POINT::default();
             let over = match pane.drag.get() {
-                Some((Drag::Slide(slider), ..)) => Some(slider),
+                Some((Drag::Slide(slider, _), ..)) => Some(slider),
                 Some(_) => None,
                 None if GetCursorPos(&mut at).is_ok()
                     && ScreenToClient(hwnd, &mut at).as_bool() =>
@@ -1198,4 +1233,39 @@ unsafe extern "system" fn proc(
 
 fn mouse_point(l: LPARAM) -> (i32, i32) {
     (i32::from(l.0 as i16), i32::from((l.0 >> 16) as i16))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grabbing_an_interior_thumb_keeps_its_slice() {
+        // A short track where a thumb's pixel position is rounded: 100 layers
+        // over 136 pixels, keeping 3 layers.
+        let layers = 100;
+        let t = step_slider(1., layers, -97);
+        let track = Track {
+            slider: Slider::Side,
+            line: 180,
+            one: 21,
+            all: 157,
+            layers,
+            kept: kept_layers(layers, t),
+            reach: 12,
+            thumb_reach: 8,
+        };
+        assert_eq!(track.kept, 3);
+        let y = track.line;
+        let x = track.thumb() + 3;
+        let grab = track.grab(x, y, t);
+        assert!(grab.is_some());
+        assert_eq!(kept_layers(layers, track.position(x, y, grab)), 3);
+        // Dragging moves it by the pointer's travel.
+        assert_eq!(kept_layers(layers, track.position(x + 14, y, grab)), 13);
+        // A press on the track beside the thumb jumps there instead.
+        let beside = track.thumb() + 30;
+        assert_eq!(track.grab(beside, y, t), None);
+        assert!(kept_layers(layers, track.position(beside, y, None)) > 3);
+    }
 }
