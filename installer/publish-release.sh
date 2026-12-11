@@ -4,9 +4,10 @@ cd "$1"
 export GH_REPO="$GITHUB_REPOSITORY"
 
 suffix=${LITEMATIC_NIGHTLY_DATE:+-$LITEMATIC_NIGHTLY_DATE}
+# The workflow names the downloads: versioned for tags, dated for nightlies.
 downloads=(
-    "LitematicPreview-x64${suffix}.msi"
-    "litematic-preview-windows-x64${suffix}.zip"
+    "${MSI_ASSET:?MSI_ASSET is required}"
+    "${ZIP_ASSET:?ZIP_ASSET is required}"
 )
 if [[ "$GITHUB_REF" != refs/heads/main ]]; then
     sha256sum "${downloads[@]}" > SHA256SUMS.txt

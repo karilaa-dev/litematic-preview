@@ -34,11 +34,27 @@ jobs:
       channel: ${{ steps.identity.outputs.channel }}
       sign: ${{ steps.identity.outputs.sign }}
       nightly_date: ${{ steps.identity.outputs.date }}
-      nightly_suffix: ${{ steps.identity.outputs.date && format('-{0}', steps.identity.outputs.date) || '' }}
+      msi_asset: ${{ steps.identity.outputs.msi_asset }}
+      zip_asset: ${{ steps.identity.outputs.zip_asset }}
     steps:
       - id: identity
         run: |
           sign=false
+          # Release downloads carry their tag, such as LitematicPreview-v1.0.2-x64.msi.
+          # Nightlies keep a date (and get a run number when published); other
+          # builds use the plain names.
+          msi=LitematicPreview-x64.msi
+          zip=litematic-preview-windows-x64.zip
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            msi="LitematicPreview-$GITHUB_REF_NAME-x64.msi"
+            zip="LitematicPreview-$GITHUB_REF_NAME-x64.zip"
+          elif [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            date=$(date -u +%Y-%m-%d)
+            msi="LitematicPreview-x64-$date.msi"
+            zip="litematic-preview-windows-x64-$date.zip"
+          fi
+          echo "msi_asset=$msi" >> "$GITHUB_OUTPUT"
+          echo "zip_asset=$zip" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             channel=nightly
           elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
@@ -56,7 +72,7 @@ jobs:
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           echo "sign=$sign" >> "$GITHUB_OUTPUT"
           if [[ "$channel" == nightly ]]; then
-            echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+            echo "date=$date" >> "$GITHUB_OUTPUT"
           fi
 
   check-linux:
@@ -239,8 +255,8 @@ jobs:
       id-token: write
     env:
       SIGN: ${{ needs.identify.outputs.sign }}
-      MSI_ASSET: LitematicPreview-x64${{ needs.identify.outputs.nightly_suffix }}.msi
-      ZIP_ASSET: litematic-preview-windows-x64${{ needs.identify.outputs.nightly_suffix }}.zip
+      MSI_ASSET: ${{ needs.identify.outputs.msi_asset }}
+      ZIP_ASSET: ${{ needs.identify.outputs.zip_asset }}
       JSIGN_VERSION: '7.6'
       JSIGN_SHA256: 6cf58aa080e7ff82656f320cff8d4a3bff30408df8766806dcba3740dd839fa5
       SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || 'https://eus.codesigning.azure.net' }}
@@ -334,8 +350,8 @@ jobs:
     needs: [identify, package]
     runs-on: windows-2025
     env:
-      MSI_ASSET: LitematicPreview-x64${{ needs.identify.outputs.nightly_suffix }}.msi
-      ZIP_ASSET: litematic-preview-windows-x64${{ needs.identify.outputs.nightly_suffix }}.zip
+      MSI_ASSET: ${{ needs.identify.outputs.msi_asset }}
+      ZIP_ASSET: ${{ needs.identify.outputs.zip_asset }}
       EXPECT_SIGNED: ${{ needs.identify.outputs.sign }}
     steps:
       - uses: actions/download-artifact@v8
@@ -428,12 +444,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: LitematicPreview-x64${{ needs.identify.outputs.nightly_suffix }}.msi
+          name: ${{ needs.identify.outputs.msi_asset }}
           path: dist
           skip-decompress: true
       - uses: actions/download-artifact@v8
         with:
-          name: litematic-preview-windows-x64${{ needs.identify.outputs.nightly_suffix }}.zip
+          name: ${{ needs.identify.outputs.zip_asset }}
           path: dist
           skip-decompress: true
       - name: Publish packages and SHA-256 checksums
@@ -441,4 +457,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LITEMATIC_BUILD_CHANNEL: ${{ needs.identify.outputs.channel }}
           LITEMATIC_NIGHTLY_DATE: ${{ needs.identify.outputs.nightly_date }}
+          MSI_ASSET: ${{ needs.identify.outputs.msi_asset }}
+          ZIP_ASSET: ${{ needs.identify.outputs.zip_asset }}
         run: bash installer/publish-release.sh dist

@@ -11,16 +11,16 @@ Both images show [*CFK pirate purple elf ship*](docs/examples/cfk-pirate-purple-
 ## Install on Windows x64
 
 1. Install the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe) if it is not already present on your PC. If it is missing, the MSI installer adds a setup step with a download link and continues once it is installed; `scripts\install.ps1` stops with the same link.
-2. Download **`LitematicPreview-x64.msi`** from [Releases](https://github.com/karilaa-dev/litematic-preview/releases) (or a **Build and verify** Actions run) and open it. Full `v*` release builds are signed and timestamped with Azure Artifact Signing. It installs for your account only, without administrator rights, into `%LOCALAPPDATA%\Programs\Litematic Preview`. Setup is in Russian when Windows is set to Russian and in English otherwise; run `msiexec /i LitematicPreview-x64.msi LITEMATIC_LANG=en` (or `ru`) to choose.
+2. Download the MSI from [Releases](https://github.com/karilaa-dev/litematic-preview/releases) and open it. Release files are named after their version, such as **`LitematicPreview-v1.0.2-x64.msi`**; nightly and Actions builds use `LitematicPreview-x64.msi` with a date or build number. Full `v*` release builds are signed and timestamped with Azure Artifact Signing. It installs for your account only, without administrator rights, into `%LOCALAPPDATA%\Programs\Litematic Preview`. Setup is in Russian when Windows is set to Russian and in English otherwise; run `msiexec /i LitematicPreview-v1.0.2-x64.msi LITEMATIC_LANG=en` (or `ru`, with the name of the file you downloaded) to choose.
 3. In Explorer, select **View → Large icons** or **Extra large icons**. Enable **Preview pane** with **Alt+P** and select a `.litematic` or `.schem` file. Explorer's “Always show icons, never thumbnails” setting must be off for generated folder icons.
 
 | Setup | Installed apps |
 | --- | --- |
 | <img src="docs/screenshots/msi-welcome.png" width="360" alt="Litematic Preview Setup notice page"> | <img src="docs/screenshots/msi-installed-apps.png" width="360" alt="Litematic Preview 0.1.0 in Settings, Installed apps"> |
 
-To uninstall, open **Settings → Apps → Installed apps**, find **Litematic Preview** and choose **Uninstall**. Running the MSI again also offers **Remove**. A newer MSI upgrades an installed one in place. Silent equivalents are `msiexec /i LitematicPreview-x64.msi /qn` and, from the same file, `msiexec /x LitematicPreview-x64.msi /qn`.
+To uninstall, open **Settings → Apps → Installed apps**, find **Litematic Preview** and choose **Uninstall**. Running the MSI again also offers **Remove**. A newer MSI upgrades an installed one in place. Silent equivalents are `msiexec /i LitematicPreview-v1.0.2-x64.msi /qn` and, from the same file, `msiexec /x LitematicPreview-v1.0.2-x64.msi /qn`.
 
-The MSI takes over an earlier ZIP installation for the same account. The portable ZIP package (`litematic-preview-windows-x64.zip`) is also published on Releases: extract it to a permanent folder, then run `.\scripts\install.ps1` and later `.\scripts\uninstall.ps1` from a normal 64-bit PowerShell window.
+The MSI takes over an earlier ZIP installation for the same account. The portable ZIP package (such as `LitematicPreview-v1.0.2-x64.zip`) is also published on Releases: extract it to a permanent folder, then run `.\scripts\install.ps1` and later `.\scripts\uninstall.ps1` from a normal 64-bit PowerShell window.
 
 The Preview pane draws the build over a neutral medium-gray (`#606060`) background with a compact overlay in the bottom-left corner showing the block count and `W × H × L` dimensions (for example, `32,209 blocks · 63 × 35 × 63`). Click the build to use the camera.
 
